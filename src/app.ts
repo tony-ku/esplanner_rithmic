@@ -1,0 +1,230 @@
+import http from 'node:http';
+import path from 'node:path';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import { WebSocketServer } from 'ws';
+import type { AppConfig } from './config.js';
+import { MarketState } from './domain/marketState.js';
+import { createLogger, type Logger } from './logging.js';
+import { MarketService } from './market/marketService.js';
+import { UiHub } from './market/uiHub.js';
+import { findProjectRoot } from './paths.js';
+import type { MarketDataProvider } from './providers/provider.js';
+import { PluginBridgeProvider } from './providers/plugin/pluginBridgeProvider.js';
+import { RProtocolProvider } from './providers/rprotocol/rprotocolProvider.js';
+
+export interface CreateAppOptions {
+  config: AppConfig;
+  logger?: Logger;
+  provider?: MarketDataProvider;
+}
+
+export interface AppInstance {
+  app: Express;
+  httpServer: http.Server;
+  wss: WebSocketServer;
+  state: MarketState;
+  service: MarketService;
+  uiHub: UiHub;
+  logger: Logger;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+export function createProvider(config: AppConfig, logger: Logger): MarketDataProvider {
+  if (config.provider === 'plugin') {
+    const plugin = config.plugin;
+    if (!plugin) throw new Error('Plugin configuration is missing');
+    return new PluginBridgeProvider({
+      httpUrl: plugin.httpUrl,
+      wsUrl: plugin.wsUrl,
+      token: plugin.token,
+      symbol: plugin.symbol,
+      exchange: plugin.exchange,
+      periodSec: config.barPeriodSec,
+      logger,
+      reconnectBaseMs: plugin.reconnectBaseMs,
+      reconnectMaxMs: plugin.reconnectMaxMs,
+    });
+  }
+  const rithmic = config.rprotocol;
+  if (!rithmic) throw new Error('R|Protocol configuration is missing');
+  return new RProtocolProvider({
+    wsUrl: rithmic.wsUrl,
+    caFile: rithmic.caFile,
+    systemName: rithmic.systemName,
+    user: rithmic.user,
+    password: rithmic.password,
+    appName: rithmic.appName,
+    appVersion: rithmic.appVersion,
+    symbolMode: rithmic.symbolMode,
+    symbol: rithmic.symbol,
+    exchange: rithmic.exchange,
+    fallbackTickSize: rithmic.fallbackTickSize,
+    historyHours: config.historyHours,
+    periodSec: config.barPeriodSec,
+    logger,
+    reconnectBaseMs: rithmic.reconnectBaseMs,
+    reconnectMaxMs: rithmic.reconnectMaxMs,
+    historyWaitMs: rithmic.historyWaitMs,
+  });
+}
+
+export function createApp(options: CreateAppOptions): AppInstance {
+  const config = options.config;
+  const logger = options.logger ?? createLogger(config.logLevel, 'app');
+  const provider = options.provider ?? createProvider(config, logger);
+  const state = new MarketState({
+    provider: provider.kind,
+    periodSec: config.barPeriodSec,
+    maxBars: config.maxBars,
+    topBookLevels: config.topBookLevels,
+  });
+  const service = new MarketService(provider, state, {
+    historyHours: config.historyHours,
+    periodSec: config.barPeriodSec,
+    logger,
+  });
+  const uiHub = new UiHub(state, service, {
+    pushHz: config.uiPushHz,
+    topBookLevels: config.topBookLevels,
+    logger,
+  });
+
+  const app = express();
+  app.disable('x-powered-by');
+
+  const startedAt = Date.now();
+  app.get('/api/health', (_req, res) => {
+    const status = state.status;
+    res.json({
+      ok: true,
+      uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+      provider: provider.kind,
+      state: status.state,
+      status,
+      instrument: state.instrument ?? null,
+      serverTime: Date.now(),
+    });
+  });
+
+  app.get('/api/snapshot', (_req, res) => {
+    res.json(state.getSnapshot(0));
+  });
+
+  app.get('/api/book', (req, res) => {
+    const depthRaw = typeof req.query.depth === 'string' ? Number(req.query.depth) : config.topBookLevels;
+    const depth = Number.isFinite(depthRaw) ? Math.max(1, Math.min(500, Math.floor(depthRaw))) : config.topBookLevels;
+    res.json({ book: state.getBookDepth(depth) ?? null, serverTime: Date.now() });
+  });
+
+  app.get('/api/config', (_req, res) => {
+    res.json({
+      provider: provider.kind,
+      barPeriodSec: config.barPeriodSec,
+      pushHz: config.uiPushHz,
+      symbol: state.instrument?.symbol ?? null,
+      exchange: state.instrument?.exchange ?? null,
+    });
+  });
+
+  app.use(
+    express.static(path.join(findProjectRoot(), 'public'), {
+      etag: true,
+      maxAge: 0,
+      fallthrough: true,
+    }),
+  );
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'not found' });
+  });
+
+  app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    logger.warn('HTTP request failed', { error: error instanceof Error ? error.message : String(error) });
+    if (!res.headersSent) res.status(500).json({ error: 'internal error' });
+  });
+
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws',
+    perMessageDeflate: false,
+    maxPayload: 64 * 1024,
+  });
+  uiHub.attach(wss);
+
+  let serviceStart: Promise<void> | undefined;
+  let stopPromise: Promise<void> | undefined;
+
+  return {
+    app,
+    httpServer,
+    wss,
+    state,
+    service,
+    uiHub,
+    logger,
+    start(): Promise<void> {
+      return new Promise<void>((resolve, reject) => {
+        const onError = (error: Error) => {
+          httpServer.off('listening', onListening);
+          reject(error);
+        };
+        const onListening = () => {
+          httpServer.off('error', onError);
+          logger.info(`Rithmic Live Chart listening at http://${config.host}:${config.port}`, {
+            provider: provider.kind,
+            barPeriodSec: config.barPeriodSec,
+            historyHours: config.historyHours,
+          });
+          // Start market data after HTTP is available so the UI can show connecting/error states.
+          if (!serviceStart) {
+            serviceStart = service.start().catch((error: unknown) => {
+              logger.error('Market service failed to start', {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          }
+          resolve();
+        };
+        httpServer.once('error', onError);
+        httpServer.once('listening', onListening);
+        httpServer.listen(config.port, config.host);
+      });
+    },
+    stop(): Promise<void> {
+      if (stopPromise) return stopPromise;
+      stopPromise = (async () => {
+        uiHub.close();
+        try {
+          wss.close();
+        } catch {
+          // ignore
+        }
+        try {
+          await service.stop();
+        } catch (error) {
+          logger.debug('Market service stop failed', { error: error instanceof Error ? error.message : String(error) });
+        }
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(done, 1500);
+          timer.unref?.();
+          try {
+            httpServer.close(() => done());
+          } catch {
+            done();
+          }
+          httpServer.closeAllConnections?.();
+        });
+      })();
+      return stopPromise;
+    },
+  };
+}

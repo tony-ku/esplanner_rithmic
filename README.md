@@ -1,0 +1,231 @@
+# Rithmic Live Chart
+
+A local, read-only real-time chart for Rithmic futures data. It streams **LastTrade**, **BestBidOffer**, and **aggregated OrderBook** updates, builds 1-minute candles from real trades, backfills history from the History Plant, and renders a single-page chart in the dark-purple visual style of the reference `rtl_export_minute` design.
+
+- **UI:** one simple chart page — header, compact live quote strip, TradingView Lightweight Charts candlestick + volume chart, crosshair OHLCV tooltip, CT session badge, and a last-bar strip.
+- **Data:** all market data comes from Rithmic. No markdown plans, level CSVs, or one-minute file polling.
+- **Transport:** provider adapter architecture:
+  - `rprotocol` — direct **R | Protocol API 0.91.0.0** over WSS (implemented).
+  - `plugin` — **R | API+ Plugin Mode** adapter + bridge contract (Node adapter implemented and tested against a fake bridge; the Windows C# bridge itself requires the official R | API+ SDK and is not included — see [`bridge/README.md`](bridge/README.md)).
+
+> **Read-only:** this app never logs into the Order or PnL plants and has no order-entry code.
+
+---
+
+## 1. Direct vs Plugin Mode (read this first)
+
+`R | Protocol API` and Rithmic Trader Pro's Plugin Mode are different interfaces:
+
+| | Direct (`rprotocol`) | Plugin Mode (`plugin`) |
+|---|---|---|
+| App talks to | Rithmic Ticker/History plants over WSS + ProtoBuf | Local `R \| API+` bridge, which talks to Trader Pro |
+| Trader Pro required | No | Yes, with **Allow Plugins** on and logged in |
+| Own market-data session | Yes | No — reuses Trader Pro's session |
+| Protocol | R \| Protocol (templates + protobufs) | R \| API+ / OMNE (not R \| Protocol) |
+| Access requirements | Rithmic API-entitled credentials (not ordinary 14-day demo) | R \| API+ SDK for a custom bridge; Trader Pro entitlement |
+
+Consequences:
+
+- A direct R | Protocol login is an independent client. Using the same Rithmic login that is active in Trader Pro can be rejected or can displace Trader Pro's market-data session. Use a dedicated login, close Trader Pro's conflicting session, or use Plugin Mode.
+- R | Protocol **cannot** connect to Trader Pro's plugin ports (`127.0.0.1:3010-3013`); those speak R | API+ / OMNE. That is why Plugin Mode uses a separate bridge adapter.
+- Do not test the direct provider during live trading if displacing Trader Pro would be a problem.
+
+---
+
+## 2. Requirements
+
+- Node.js **20 or newer** (developed/tested on Node 24).
+- Windows 10/11, macOS, or Linux for direct R | Protocol.
+- Rithmic credentials with R | Protocol access, a system name, and an endpoint (`wss://...`) from your Rithmic dev kit/account.
+- The bundled TLS trust file at `certs/rithmic_ssl_cert_auth_params` (copied from the RProtocolAPI package). TLS verification is never disabled.
+
+---
+
+## 3. Quick start — direct R | Protocol
+
+```powershell
+cd C:\path\to\esplanner_rithmic
+npm install
+Copy-Item .env.example .env
+# Edit .env: RITHMIC_WS_URL, RITHMIC_SYSTEM, RITHMIC_USER, RITHMIC_PASSWORD,
+# RITHMIC_SYMBOL, RITHMIC_EXCHANGE (and confirm the endpoint with your Rithmic materials).
+npm run build
+npm start
+```
+
+Open <http://127.0.0.1:3000>.
+
+On Windows you can also double-click **`start.bat`**, which uses `npm.cmd` (so it is unaffected by PowerShell execution-policy blocks on `npm.ps1`), installs dependencies if needed, builds, and starts the server. If PowerShell refuses `npm` with “npm.ps1 cannot be loaded”, use `npm.cmd` in PowerShell, Command Prompt, or `start.bat`.
+
+Development mode with auto-reload: `npm run dev` (or `npm.cmd run dev`).
+
+On startup the server binds loopback first, then connects the Ticker and History plants. The UI shows `CONNECTING`, `LOADING`, `LIVE`, `DEGRADED`, `RECONNECTING`, `AUTH FAILED`, or `DISPLACED` with a banner explaining non-live states.
+
+### Required `.env` keys for direct mode
+
+| Key | Purpose | Example |
+|---|---|---|
+| `DATA_PROVIDER` | `rprotocol` or `plugin` | `rprotocol` |
+| `RITHMIC_WS_URL` | Rithmic WebSocket endpoint from your kit/account | `wss://...` from kit |
+| `RITHMIC_CA_FILE` | TLS trust file (defaults to bundled cert) | `certs/rithmic_ssl_cert_auth_params` |
+| `RITHMIC_SYSTEM` | System name (confirm with system discovery) | from `probe --systems` |
+| `RITHMIC_USER` / `RITHMIC_PASSWORD` | Server-only Rithmic credentials | never sent to browser |
+| `RITHMIC_SYMBOL_MODE` | `explicit` (recommended) or `front-month` | `explicit` |
+| `RITHMIC_SYMBOL` | Contract (`explicit`) or root symbol (`front-month`) | `ESH7` or `ES` |
+| `RITHMIC_EXCHANGE` | Exchange code | `CME` |
+
+Optional keys: `HOST` (default `127.0.0.1`), `PORT` (3000), `LOG_LEVEL`, `BAR_PERIOD` (60; supports divisors of 60 or multiples of 60), `HISTORY_HOURS` (48), `UI_PUSH_HZ` (10), `TOP_BOOK_LEVELS` (10), `MAX_BARS`, `RITHMIC_TICK_SIZE` (fallback only if reference data fails), `RITHMIC_APP_NAME`, `RITHMIC_APP_VERSION`, `RITHMIC_RECONNECT_BASE_MS`, `RITHMIC_RECONNECT_MAX_MS`, `RITHMIC_HISTORY_WAIT_MS`.
+
+---
+
+## 4. Probe CLI and live verification
+
+Use the probe before running the UI, especially to confirm the endpoint, system name, account entitlement, and real OrderBook behaviour:
+
+```powershell
+npm run probe -- --systems
+npm run probe -- --gateways --system "Rithmic Test"
+npm run probe -- --markets --seconds 15
+```
+
+- `--systems` sends template 16 and prints system names from 17 (no login). Requires `RITHMIC_WS_URL` and CA.
+- `--gateways` sends template 20/21 for `--system` or `RITHMIC_SYSTEM`.
+- `--markets` loads the current `.env`, logs into Ticker and History plants, subscribes `LAST_TRADE | BBO | ORDER_BOOK`, loads history, and prints sanitized event counts, first trades/quotes/book images, live TimeBars, and book state/`update_type` counts. Credentials are never printed.
+
+The probe is the quickest way to validate the live-capture assumptions listed in §10.
+
+---
+
+## 5. Configuration and architecture
+
+```
+Browser (vanilla JS + local Lightweight Charts 4.1.3)
+   │  WS /ws (snapshot, coalesced state, bar upserts) + REST /api/*
+   ▼
+Node/TypeScript server
+   ├── MarketService        backfill + buffer/flush, status, events
+   ├── MarketState          canonical trades, quote, book, BarEngine
+   ├── UiHub                10 Hz coalescing, slow-client snapshots, WS fan-out
+   └── MarketDataProvider
+         ├── RProtocolProvider  (Ticker Plant + History Plant, WSS/ProtoBuf)
+         └── PluginBridgeProvider (localhost WS/HTTP to R|API+ bridge)
+```
+
+Key source files:
+
+- `src/providers/rprotocol/` — ProtoBuf loading (`proto.ts`), framing (`framing.ts`), request builders (`messages.ts`), plant connection/RPC/heartbeats/reconnect (`plantConnection.ts`), message decoders (`decoder.ts`), history replay (`history.ts`), provider orchestration (`rprotocolProvider.ts`), system/gateway discovery (`discovery.ts`).
+- `src/providers/plugin/` — bridge contract (`bridgeProtocol.ts`) and Node adapter (`pluginBridgeProvider.ts`).
+- `src/domain/` — `QuoteState`, `TradeState`, `BookEngine`, `BarEngine`, `MarketState`, price helpers.
+- `src/market/` — `MarketService`, `UiHub`.
+- `src/app.ts`, `src/server.ts`, `src/config.ts` — HTTP/WS server and configuration.
+- `public/` — simple chart page, `chart-core.js` pure helpers, `app.js`, `style.css`, vendored Lightweight Charts.
+- `proto/rithmic/` — required official 0.91.0.0 `.proto` files + `base.proto` from official samples; `NOTICE_Release.Notes.txt`.
+- `certs/` — Rithmic TLS trust file.
+- `scripts/probe.ts` — discovery/live probe.
+- `bridge/` — Plugin Mode bridge contract, requirements and implementation checklist (C# bridge gated on R | API+ SDK).
+- `test/` — unit and integration suites with a fake Rithmic server and fake bridge.
+
+### Protocol facts implemented
+
+- Package `0.91.0.0`, template version `5.55`.
+- **One WebSocket binary message = one protobuf frame, no 4-byte length prefix** (official 0.81+ v2.0 payload format; not copied from older third-party clients).
+- Separate plants: Ticker (`infra_type=1`) and History (`infra_type=3`), own heartbeat/lifecycle.
+- Login sets `aggregated_quotes=false`; subscribe sends `update_bits=7`.
+- Requests correlate by `user_msg`; no `ws.once('message')` RPC shortcuts.
+- Heartbeats use the server-provided `heartbeat_interval`; template 75 reject and template 77 forced logout are handled. Auth failure and forced logout do **not** auto-retry.
+- LastTrade/BBO are merged with `presence_bits` and `clear_bits`; 64-bit `_64` size/volume fields are preferred; initial snapshots seed state without becoming trade prints/bars.
+- OrderBook: `SNAPSHOT_IMAGE` replaces the book; `SOLO` is atomic; `BEGIN/MIDDLE/END` batches commit atomically at `END`; `CLEAR_ORDER_BOOK`/`NO_BOOK`/unknown/crossed/invalid updates fail safe to `stale`/`unavailable`; zero size deletes a level; depth and update timestamps are preserved.
+- History: template 202 replay (`MINUTE_BAR`, period 1, `resume_bars=true`), `marker` is **close** time → converted to bar open time; data vs terminal frames detected via `rq_handler_rp_code`/`rp_code`; 10,000-bar cap handled by pagination + dedupe + no-progress stop.
+- Live 1-minute TimeBars (template 200 request / 201 response, template 250 data) replace tick-aggregated bars for the same bucket and never add volume on top.
+- Tick-level aggregation: exchange source time preferred when valid and within 5s of gateway time; late trades correct live buckets; official bars are immutable against later ticks.
+- Ticker drop: reset quote/book, re-login, re-subscribe, refetch missed bars from the last official close. History drop: live ticks continue; gap backfill runs when History returns.
+- History replay failure: chart remains live from ticks onward and status reports degraded with the Rithmic error text.
+
+### Time and sessions
+
+- All timestamps are UTC epoch seconds/milliseconds. Chart labels/tooltips format in **America/Chicago (CT)** via `Intl.DateTimeFormat`, DST-safe.
+- The RTH/ON/Closed session badge is a **visual CT clock classification** (RTH 08:30–16:00, break 16:00–17:00, ON otherwise), not an exchange holiday/half-day calendar.
+
+---
+
+## 6. UI and HTTP/WebSocket API
+
+### Simple chart UI
+
+- Palette and chart styling follow the reference design: backgrounds `#120a1e`/`#150a24`/`#1a0f2a`/`#1d1030`, borders `#3a1f3a`/`#4a2352`, grid `#2a163f`, green `#7ee787`, pink `#ff6b8a`, amber `#f5a623`, lavender `#c9a0ff`.
+- Candles + volume histogram, dotted amber last-price line, crosshair OHLCV tooltip, session badge, top-right live/disconnected banner, last-bar strip.
+- Quote strip: Last + change (Rithmic `net_change`/`percent_change` preferred, else first chart bar open), Bid × size, Ask × size, Spread in price and ticks, cumulative volume and VWAP when Rithmic supplies them. Missing values show `—`.
+- Order book is **not** drawn as a ladder in v1; normalized top-N book state is streamed to the browser and available over REST for the next iteration.
+- Lightweight Charts is vendored locally at `public/vendor/` (license alongside); no CDN dependency.
+
+### Endpoints
+
+- `GET /api/health` — liveness, provider, state, status details, instrument, server time. No credentials.
+- `GET /api/snapshot` — full canonical snapshot: instrument, bars, lastTrade, quote, book, status, barPeriod, serverTime, seq.
+- `GET /api/book?depth=N` — current book snapshot (clamped 1..500) and state; `null` before subscription.
+- `GET /api/config` — public provider/symbol/period/push settings only.
+- `WS /ws` — server pushes:
+  - `{ type: "snapshot", snapshot: MarketSnapshot }` on connect (and when resynchronizing a slow client)
+  - `{ type: "bars", bars: Bar[], seq }` for upserts (chunked; same open time replaces)
+  - `{ type: "state", state: PublicState }` at most `UI_PUSH_HZ` times per second (lastTrade, quote, top book, status, barPeriod, time, seq)
+  - Client may send `{ "type": "ping" }` → `{ "type": "pong", serverTime }`.
+- Slow browser clients: when `bufferedAmount` exceeds the high-water mark, incremental state/book updates are skipped for that client and a fresh snapshot is sent once the buffer drains. Feed ingestion is never blocked by a browser.
+
+---
+
+## 7. Plugin Mode / `R | API+` bridge
+
+Plugin Mode requires a Windows bridge built with the official R | API+ SDK. The Node adapter, local contract, and contract tests are included; **the C# bridge is not implemented in this repository** because the R | API+ SDK is not part of the supplied RProtocolAPI package.
+
+To use Plugin Mode once a bridge exists:
+
+```dotenv
+DATA_PROVIDER=plugin
+PLUGIN_BRIDGE_HTTP_URL=http://127.0.0.1:39001
+PLUGIN_BRIDGE_WS_URL=ws://127.0.0.1:39001/v1/stream
+PLUGIN_BRIDGE_TOKEN=<shared local secret>
+PLUGIN_SYMBOL=ESH7
+PLUGIN_EXCHANGE=CME
+```
+
+The bridge attaches to Trader Pro's local plugin host (market data `127.0.0.1:3010`, history `127.0.0.1:3012`, encoding `4`) with the same credentials as Trader Pro, while Trader Pro runs with **Allow Plugins** enabled. It exposes the `bridge-protocol v1` HTTP/WS contract documented in [`bridge/README.md`](bridge/README.md). The Node adapter supports live status/degraded handling, bridge reconnect, and gap-bar backfill for reconnect parity.
+
+---
+
+## 8. Tests
+
+```powershell
+npm test                # all unit + integration tests
+npm run test:unit
+npm run test:integration
+npm run build
+```
+
+Coverage highlights:
+
+- **Unit:** tick/price formatting; trade/quote presence/clear-bit merges; OrderBook state machine (snapshot/solo/batch/clear/no-book/crossed/off-tick); BarEngine OHLCV/late trades/official override/retention; CT/DST formatting and session classification; quote view/status mapping; ProtoBuf builders/framing/template IDs/64-bit helpers; LastTrade/BBO/OrderBook/TimeBar/reference/front-month decoders; history pagination/dedupe/no-progress/page-cap; backoff/heartbeat timing; config validation.
+- **Integration:** fake Rithmic WSS server (Ticker + History plants) exercising login, reference data, subscribe bits 7, snapshots/deltas, OrderBook batches, history replay, live TimeBar, graceful unsubscribe/logout, auth failure without retries, ticker reconnect + resubscribe + gap backfill, history replay failure degradation, front-month resolution, system/gateway discovery; fake `R | API+` bridge exercising canonical events, history, bad-token non-retry, transient plugin-not-connected recovery, WebSocket drop/resubscribe/backfill; full app server test (REST + browser WS + official bar immutability + no credential leaks + local assets); UiHub coalescing/chunking/slow-client snapshot fallback.
+- **Not covered by automation:** actual Rithmic account connectivity. Follow §4 with your credentials in a safe session.
+
+---
+
+## 9. Known limitations (v1)
+
+- **No live Rithmic credentials were available during development.** Protocol code follows the official 0.91.0.0 kit and is verified against synthetic/fake servers; run `probe --markets` before relying on live data.
+- **OrderBook live semantics need a capture check.** `SNAPSHOT_IMAGE` is treated as a full replacement; `BEGIN/MIDDLE/END` commit at `END`; deltas before a synced image are rejected as stale. If a live capture shows a different image/batch convention, update only `BookEngine` + tests.
+- **Plugin Mode C# bridge is gated** on obtaining the official R | API+ SDK; do not use the older DLL bundled with NinjaTrader. See `bridge/README.md`.
+- **One-minute timeframe in the UI.** The server/bar engine is parameterized for other periods (`BAR_PERIOD` divisor/multiple of 60) but v1 UI has no timeframe/timezone selector.
+- **Standard decimal tick products only.** Exotic tick-size/price-display formats are flagged unsupported rather than rendered with wrong precision.
+- **No local tick/bar persistence.** Restart rehydrates from History Plant; if History is unavailable the chart starts from live ticks and shows degraded status.
+- **Visual session classification** is clock-based, not an exchange holiday calendar.
+- **No OrderBook ladder yet** in the UI; data is available through `/ws`, `/api/book`, `/api/snapshot`.
+- **Single external symbol/provider per process.** No symbol picker/watchlist.
+
+---
+
+## 10. Security and licensing
+
+- `.env` is gitignored; credentials are read server-side only, never returned by APIs/WS/logs. Test fixtures use fake credentials.
+- TLS verification is always enabled with the Rithmic CA file; the sample's `rejectUnauthorized: false` is not used.
+- HTTP/WS bind `127.0.0.1` by default and have no authentication; do not expose the app to untrusted networks.
+- Rithmic `.proto` files and certificate are proprietary and included only for local operation with the supplied kit. Do not redistribute them or Rithmic market data. Lightweight Charts is Apache-2.0 with its license in `public/vendor/LIGHTWEIGHT_CHARTS_LICENSE`.

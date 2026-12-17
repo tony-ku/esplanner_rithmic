@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rithmic Live Chart</title>
+  <link rel="stylesheet" href="/style.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%231a0f2a'/%3E%3Cpath d='M7 22l5-8 5 4 8-12' fill='none' stroke='%23ff3b6b' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <script src="/vendor/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Rithmic Live Chart <span class="title-sep">&mdash;</span> <span id="symbol">&mdash;</span><span id="exchange" class="exchange"></span></h1>
+    <div class="header-right">
+      <span id="feed-meta" class="feed-meta">no ticks yet</span>
+      <div id="status-box" class="status-box status-muted" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status">CONNECTING&hellip;</span>
+      </div>
+    </div>
+  </header>
+
+  <section id="quote-strip" aria-label="Live quote summary">
+    <div class="quote-item quote-primary">
+      <div class="quote-label">Last Price</div>
+      <div id="q-last" class="quote-value primary">&mdash;</div>
+      <div id="q-change" class="quote-sub">&mdash;</div>
+    </div>
+    <div class="quote-item">
+      <div class="quote-label">Bid</div>
+      <div id="q-bid" class="quote-value bid">&mdash;</div>
+      <div id="q-bid-size" class="quote-sub">size &mdash;</div>
+    </div>
+    <div class="quote-item">
+      <div class="quote-label">Ask</div>
+      <div id="q-ask" class="quote-value ask">&mdash;</div>
+      <div id="q-ask-size" class="quote-sub">size &mdash;</div>
+    </div>
+    <div class="quote-item">
+      <div class="quote-label">Spread</div>
+      <div id="q-spread" class="quote-value">&mdash;</div>
+      <div id="q-spread-ticks" class="quote-sub">&mdash;</div>
+    </div>
+    <div class="quote-item">
+      <div class="quote-label">Volume</div>
+      <div id="q-volume" class="quote-value">&mdash;</div>
+      <div id="q-vwap" class="quote-sub">VWAP &mdash;</div>
+    </div>
+  </section>
+
+  <main id="chart-pane">
+    <div id="chart">
+      <div id="session-badge" class="session-badge session-unknown">&mdash;</div>
+      <div id="chart-note" class="chart-note">1m &middot; CT</div>
+      <div id="chart-empty" class="chart-empty">
+        <div class="chart-empty-title">Waiting for live ticks&hellip;</div>
+        <div id="chart-empty-sub" class="chart-empty-sub">Connecting to the local feed</div>
+      </div>
+      <div id="ohlc-tooltip" hidden></div>
+      <div id="stale-banner" class="stale-banner" hidden></div>
+    </div>
+    <div id="last-bar" class="last-bar">&mdash;</div>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
