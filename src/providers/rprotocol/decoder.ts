@@ -2,7 +2,7 @@ import { decimalsForTickSize } from '../../domain/price.js';
 import { BOOK_PRESENCE, type BookInputLevel, type BookMessage } from '../../domain/bookEngine.js';
 import { QUOTE_PRESENCE, type QuoteDelta } from '../../domain/quoteState.js';
 import { TRADE_PRESENCE, type TradeDelta } from '../../domain/tradeState.js';
-import type { Aggressor, Bar, Instrument, QuoteSide } from '../../domain/types.js';
+import type { Aggressor, Bar, Instrument, QuoteSide, ValueAreaLevel } from '../../domain/types.js';
 import type { ProviderKind } from '../../domain/types.js';
 import { optionalFiniteNumber, optionalSafeInt, type ProtoObject } from './proto.js';
 
@@ -351,6 +351,128 @@ export function instrumentFromReference(
     instrument.tickValue = Number((ref.singlePointValue * tickSize).toPrecision(12));
   }
   return instrument;
+}
+
+export interface DecodedVolumeProfileMinuteBar {
+  time: number;
+  levels: ValueAreaLevel[];
+  profileVolume: number;
+  reportedVolume: number;
+}
+
+function zipProfileVolumes(
+  side: string,
+  prices: unknown[],
+  primary: unknown,
+  legacy: unknown,
+): number[] {
+  const volumes = pick64(primary, legacy);
+  if (volumes.length === 0) return new Array(prices.length).fill(0) as number[];
+  if (volumes.length !== prices.length) {
+    throw new Error(
+      `Volume profile ${side} array length ${volumes.length} does not match price array length ${prices.length}`,
+    );
+  }
+  return volumes.map((value, index) => optionalSafeInt(value, `${side}[${index}]`) ?? 0);
+}
+
+export function decodeVolumeProfileMinuteBar(
+  raw: ProtoObject,
+  periodSec = 60,
+): DecodedVolumeProfileMinuteBar | null {
+  const marker = optionalFiniteNumber(raw.marker, 'marker');
+  if (marker === undefined || marker <= 0) return null;
+  const time = Math.trunc(marker) - periodSec;
+  if (time <= 0) return null;
+
+  const prices = repeatedArray(raw.profile_price);
+  const noAggressor = zipProfileVolumes(
+    'profile_no_aggressor_volume_64',
+    prices,
+    raw.profile_no_aggressor_volume_64,
+    raw.profile_no_aggressor_volume,
+  );
+  const bid = zipProfileVolumes(
+    'profile_bid_volume_64',
+    prices,
+    raw.profile_bid_volume_64,
+    raw.profile_bid_volume,
+  );
+  const ask = zipProfileVolumes(
+    'profile_ask_volume_64',
+    prices,
+    raw.profile_ask_volume_64,
+    raw.profile_ask_volume,
+  );
+  const reportedVolume = optionalSafeInt(raw.volume, 'volume') ?? 0;
+
+  const levels: ValueAreaLevel[] = [];
+  let profileVolume = 0;
+  for (let index = 0; index < prices.length; index += 1) {
+    const price = optionalFiniteNumber(prices[index], `profile_price[${index}]`);
+    if (price === undefined || price <= 0) continue;
+    const volume = noAggressor[index] + bid[index] + ask[index];
+    if (volume <= 0) continue;
+    levels.push({ price, volume });
+    profileVolume += volume;
+  }
+  return { time, levels, profileVolume, reportedVolume };
+}
+
+export interface DecodedTickPrint {
+  price: number;
+  size: number;
+  timeMs: number;
+  seq?: string;
+}
+
+/**
+ * Decode one ResponseTickBarReplay (207) data frame from a 1-trade bar replay.
+ * The close timestamp is index 1 of data_bar_ssboe/usecs (index 0 is the bar
+ * open, which Rithmic stamps with the request start second for the first print).
+ */
+export function decodeTickBarReplay(raw: ProtoObject): DecodedTickPrint | null {
+  const ssboe = repeatedArray(raw.data_bar_ssboe);
+  if (ssboe.length === 0) return null;
+  const usecs = repeatedArray(raw.data_bar_usecs);
+
+  const price = optionalFiniteNumber(raw.close_price ?? raw.open_price, 'close_price');
+  if (price === undefined || price <= 0) return null;
+  const size = optionalSafeInt(raw.volume, 'volume') ?? 0;
+  if (size <= 0) return null;
+
+  const index = ssboe.length - 1;
+  const seconds = optionalFiniteNumber(ssboe[index], `data_bar_ssboe[${index}]`);
+  if (seconds === undefined || seconds <= 0) return null;
+  const usecValue = usecs.length > 0 ? usecs[Math.min(index, usecs.length - 1)] : 0;
+  const micros = optionalFiniteNumber(usecValue, 'data_bar_usecs') ?? 0;
+  const timeMs = Math.trunc(seconds) * 1000 + Math.floor(Math.max(0, micros) / 1000);
+
+  const seqArray = repeatedArray(raw.data_bar_seq_num);
+  const seq = seqArray.length > 0 ? String(seqArray[seqArray.length - 1]) : undefined;
+  return { price, size, timeMs, seq };
+}
+
+export function decodeVolumeAtPrice(raw: ProtoObject): {
+  levels: ValueAreaLevel[];
+  timeMs?: number;
+} {
+  const prices = repeatedArray(raw.trade_price);
+  const volumes = pick64(raw.volume_at_price_64, raw.volume_at_price);
+  if (volumes.length > 0 && volumes.length !== prices.length) {
+    throw new Error(
+      `Volume at price array length ${volumes.length} does not match price array length ${prices.length}`,
+    );
+  }
+  const levels: ValueAreaLevel[] = [];
+  for (let index = 0; index < prices.length; index += 1) {
+    const price = optionalFiniteNumber(prices[index], `trade_price[${index}]`);
+    if (price === undefined || price <= 0) continue;
+    const volume = volumes.length > 0 ? optionalSafeInt(volumes[index], `volume_at_price[${index}]`) ?? 0 : 0;
+    if (volume > 0) levels.push({ price, volume });
+  }
+  const timeMs = rithmicTimeToMs(raw.ssboe, raw.usecs);
+  return timeMs !== undefined ? { levels, timeMs } : { levels };
 }
 
 export function decodeFrontMonthContract(

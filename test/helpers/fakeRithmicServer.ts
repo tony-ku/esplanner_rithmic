@@ -16,6 +16,10 @@ const OUTBOUND_TEMPLATE_ID: Record<string, number> = {
   OrderBook: 156,
   ResponseTimeBarUpdate: 201,
   ResponseTimeBarReplay: 203,
+  ResponseTickBarReplay: 207,
+  ResponseVolumeProfileMinuteBars: 209,
+  ResponseResumeBars: 211,
+  ResponseGetVolumeAtPrice: 120,
   TimeBar: 250,
 };
 
@@ -32,6 +36,10 @@ export interface FakeRithmicOptions {
   tradingSymbol?: string;
   exchange?: string;
   historyFrames?: (request: ProtoObject, requestId: string) => ProtoObject[];
+  volumeProfileFrames?: (request: ProtoObject, requestId: string) => ProtoObject[];
+  tickReplayFrames?: (request: ProtoObject, requestId: string) => ProtoObject[];
+  resumeRpCode?: string[];
+  onResume?: (requestKey: string, resumeUserMsg: string) => void;
   onSubscribe?: (info: FakeConnectionInfo, message: ProtoObject) => void;
 }
 
@@ -310,6 +318,49 @@ export class FakeRithmicServer {
           user_msg: frame.user_msg ?? [id],
         });
       }
+      return;
+    }
+
+    if (templateId === 208) {
+      const id = requestId ?? 'profile';
+      const frames =
+        this.options.volumeProfileFrames?.(message, id) ?? [
+          { rq_handler_rp_code: [], rp_code: ['0'] },
+        ];
+      for (const frame of frames) {
+        this.sendTyped(entry.ws, 'ResponseVolumeProfileMinuteBars', {
+          ...frame,
+          template_id: 209,
+          user_msg: frame.user_msg ?? [id],
+        });
+      }
+      return;
+    }
+
+    if (templateId === 206) {
+      const id = requestId ?? 'ticks';
+      const frames =
+        this.options.tickReplayFrames?.(message, id) ?? [
+          { rq_handler_rp_code: [], rp_code: ['0'] },
+        ];
+      for (const frame of frames) {
+        this.sendTyped(entry.ws, 'ResponseTickBarReplay', {
+          ...frame,
+          template_id: 207,
+          user_msg: frame.user_msg ?? [id],
+        });
+      }
+      return;
+    }
+
+    if (templateId === 210) {
+      const key = String(message.request_key ?? '');
+      const id = requestId ?? 'resume';
+      this.sendTyped(entry.ws, 'ResponseResumeBars', {
+        user_msg: [id],
+        rp_code: this.options.resumeRpCode ?? ['0'],
+      });
+      this.options.onResume?.(key, id);
     }
   }
 

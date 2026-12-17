@@ -41,6 +41,21 @@ export function isReplayDataFrame(raw: ProtoObject): boolean {
   return !isReplayTerminalFrame(raw) && typeof raw.marker === 'number' && raw.marker > 0;
 }
 
+/**
+ * A truncation notice closes a cut replay with a request_key, no data, and no
+ * rp_code. Continue it with RequestResumeBars (210) using that key.
+ */
+export function isReplayTruncationNotice(raw: ProtoObject): boolean {
+  const handlerCodes = stringArray(raw.rq_handler_rp_code);
+  const rpCodes = stringArray(raw.rp_code);
+  if (handlerCodes.length > 0 || rpCodes.length > 0) return false;
+  if (typeof raw.request_key !== 'string' || raw.request_key.length === 0) return false;
+  if (typeof raw.marker === 'number' && raw.marker > 0) return false;
+  const tickTimes = Array.isArray(raw.data_bar_ssboe) ? raw.data_bar_ssboe : [];
+  const fills = Array.isArray(raw.fill_id) ? raw.fill_id : [];
+  return tickTimes.length === 0 && fills.length === 0;
+}
+
 export async function replayHistory(
   input: {
     symbol: string;

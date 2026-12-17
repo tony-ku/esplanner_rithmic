@@ -146,6 +146,190 @@ export function buildQuoteView({ lastTrade, quote, instrument, firstOpen, lastBa
   };
 }
 
+/**
+ * Plan the VAH/VAL-only overlay labels. Labels outside the visible price
+ * range are omitted; overlapping labels are nudged apart; identical VAH/VAL
+ * prices merge into one combined label.
+ */
+export function planValueAreaLabels({
+  vah,
+  val,
+  yVah,
+  yVal,
+  height,
+  precision = 2,
+  minGap = 14,
+  margin = 4,
+  partial = false,
+}) {
+  const inside = (price, y) =>
+    price !== null &&
+    price !== undefined &&
+    Number.isFinite(Number(price)) &&
+    y !== null &&
+    y !== undefined &&
+    Number.isFinite(Number(y)) &&
+    y >= margin &&
+    y <= height - margin;
+  const showVah = inside(vah, yVah);
+  const showVal = inside(val, yVal);
+  if (!showVah && !showVal) return [];
+  const suffix = partial ? '*' : '';
+
+  if (showVah && showVal && Number(vah) === Number(val)) {
+    return [
+      {
+        kind: 'both',
+        price: Number(vah),
+        y: Math.round(((Number(yVah) + Number(yVal)) / 2) * 10) / 10,
+        text: `VAH/VAL ${formatPriceValue(vah, precision)}${suffix}`,
+      },
+    ];
+  }
+
+  const entries = [];
+  if (showVah) {
+    entries.push({
+      kind: 'vah',
+      price: Number(vah),
+      y: Number(yVah),
+      text: `VAH ${formatPriceValue(vah, precision)}${suffix}`,
+    });
+  }
+  if (showVal) {
+    entries.push({
+      kind: 'val',
+      price: Number(val),
+      y: Number(yVal),
+      text: `VAL ${formatPriceValue(val, precision)}${suffix}`,
+    });
+  }
+  entries.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < entries.length; i += 1) {
+    if (entries[i].y - entries[i - 1].y < minGap) {
+      entries[i].y = entries[i - 1].y + minGap;
+    }
+  }
+  const last = entries[entries.length - 1];
+  const overflow = last.y - (height - margin);
+  if (overflow > 0) {
+    for (const entry of entries) entry.y -= overflow;
+  }
+  return entries.map((entry) => ({ ...entry, y: Math.round(entry.y * 10) / 10 }));
+}
+
+/**
+ * Convert developing-VPOC step history into Lightweight Charts line data
+ * aligned to chart bar timestamps. Each step starts a new horizontal plateau
+ * (rendered as a step function); the value is carried forward until the next
+ * VPOC change, multiple intra-bar changes collapse to the last value in that
+ * bar, and the line is clipped to the RTH session's bars.
+ */
+export function buildVpocStepSeries({
+  history,
+  barTimes,
+  barPeriodSec = 60,
+  sessionStartMs,
+  sessionEndMs,
+}) {
+  if (!Array.isArray(barTimes) || barTimes.length === 0) return [];
+  const period =
+    Number.isFinite(Number(barPeriodSec)) && Number(barPeriodSec) > 0 ? Number(barPeriodSec) : 60;
+  const times = barTimes
+    .map((time) => Number(time))
+    .filter((time) => Number.isFinite(time))
+    .sort((a, b) => a - b);
+  if (times.length === 0) return [];
+
+  const startSec = Number.isFinite(Number(sessionStartMs))
+    ? Math.floor(Number(sessionStartMs) / 1000)
+    : null;
+  const endSec = Number.isFinite(Number(sessionEndMs))
+    ? Math.floor(Number(sessionEndMs) / 1000)
+    : null;
+
+  const steps = [];
+  if (Array.isArray(history)) {
+    for (const step of history) {
+      const timeMs = Number(step && step.timeMs);
+      const price = Number(step && step.price);
+      if (!Number.isFinite(timeMs) || !Number.isFinite(price)) continue;
+      const stepSec = Math.floor(timeMs / 1000);
+      if (startSec !== null && stepSec < startSec) continue;
+      if (endSec !== null && stepSec >= endSec) continue;
+      steps.push({ barTime: Math.floor(stepSec / period) * period, price });
+    }
+  }
+  if (steps.length === 0) return [];
+  steps.sort((a, b) => a.barTime - b.barTime);
+
+  const data = [];
+  let stepIndex = 0;
+  let currentPrice = null;
+  for (const time of times) {
+    if (startSec !== null && time < startSec) continue;
+    if (endSec !== null && time >= endSec) continue;
+    while (stepIndex < steps.length && steps[stepIndex].barTime <= time) {
+      currentPrice = steps[stepIndex].price;
+      stepIndex += 1;
+    }
+    if (currentPrice !== null) data.push({ time, value: currentPrice });
+  }
+  return data;
+}
+
+/**
+ * Place the short right-side extension of the current VPOC line. It starts at
+ * the developing line's latest point and stops at the right price scale (the
+ * built-in price line only draws the axis label), never across the full chart.
+ */
+export function planVpocExtension({
+  y,
+  xStart,
+  width,
+  scaleWidth,
+  height,
+  margin = 2,
+}) {
+  if (![y, xStart, width, height].every((value) => value !== null && value !== undefined && Number.isFinite(Number(value)))) {
+    return null;
+  }
+  const yNum = Number(y);
+  const xNum = Number(xStart);
+  const heightNum = Number(height);
+  const scale = Number.isFinite(Number(scaleWidth)) ? Number(scaleWidth) : 0;
+  const plotRight = Number(width) - scale;
+  if (yNum < margin || yNum > heightNum - margin) return null;
+  if (xNum < 0 || xNum > plotRight) return null;
+  const segmentWidth = plotRight - xNum;
+  if (segmentWidth <= 0) return null;
+  return { left: xNum, top: yNum, width: segmentWidth };
+}
+
+export function describeValueArea(valueArea) {
+  if (!valueArea || typeof valueArea !== 'object') return '';
+  const parts = [];
+  if (valueArea.sessionDate) parts.push(`RTH ${valueArea.sessionDate}`);
+  if (
+    Number.isFinite(Number(valueArea.sessionStartMs)) &&
+    Number.isFinite(Number(valueArea.sessionEndMs))
+  ) {
+    parts.push(
+      `${formatCT(Number(valueArea.sessionStartMs) / 1000, false)}–${formatCT(Number(valueArea.sessionEndMs) / 1000, false)} CT`,
+    );
+  }
+  const phaseLabel =
+    valueArea.phase === 'frozen'
+      ? 'frozen'
+      : valueArea.phase === 'accumulating'
+        ? 'accumulating'
+        : 'waiting for RTH trades';
+  parts.push(phaseLabel);
+  if (!valueArea.complete) parts.push('partial session');
+  if (valueArea.source) parts.push(`source: ${valueArea.source}`);
+  return parts.join(' · ');
+}
+
 const STATUS_MAP = {
   live: { label: 'LIVE', className: 'status-ok', bannerKind: 'ok', banner: null },
   degraded: { label: 'DEGRADED', className: 'status-warn', bannerKind: 'warn', banner: 'Feed degraded' },

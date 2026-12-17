@@ -14,6 +14,391 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueArea', async (t) => {
+  // Wednesday 2026-12-16 10:00:05 CT (CST) -> accumulating RTH session.
+  const nowMs = Date.UTC(2026, 11, 16, 16, 0, 5);
+  const sessionStartSec = Date.UTC(2026, 11, 16, 14, 30, 0) / 1000;
+  const cutoffSec = Math.floor(nowMs / 1000);
+  const currentMinuteStart = Math.floor(cutoffSec / 60) * 60;
+  const nativeEndSec = currentMinuteStart;
+
+  const server = new FakeRithmicServer({
+    historyFrames: (_request, id) => [{ user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] }],
+    volumeProfileFrames: (request, id) => {
+      assert.equal(request.start_index, sessionStartSec);
+      return [
+        {
+          user_msg: [id],
+          rq_handler_rp_code: ['0'],
+          rp_code: [],
+          symbol: 'ESH7',
+          exchange: 'CME',
+          period: '1',
+          marker: sessionStartSec + 60,
+          num_trades: 3,
+          volume: 12,
+          bid_volume: 5,
+          ask_volume: 7,
+          open_price: 7000,
+          high_price: 7000.5,
+          low_price: 7000,
+          close_price: 7000.25,
+          profile_price: [7000, 7000.5],
+          profile_no_aggressor_volume_64: [0, 0],
+          profile_bid_volume_64: [5, 1],
+          profile_ask_volume_64: [5, 1],
+        },
+        { user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] },
+      ];
+    },
+    tickReplayFrames: (request, id) => {
+      assert.equal(request.start_index, nativeEndSec);
+      assert.equal(request.finish_index, cutoffSec);
+      return [
+        {
+          user_msg: [id],
+          rq_handler_rp_code: ['0'],
+          rp_code: [],
+          symbol: 'ESH7',
+          exchange: 'CME',
+          type: 1,
+          sub_type: 1,
+          type_specifier: '1',
+          data_bar_seq_num: ['p1'],
+          num_trades: 1,
+          volume: 5,
+          bid_volume: 0,
+          ask_volume: 5,
+          open_price: 7001,
+          close_price: 7001,
+          high_price: 7001,
+          low_price: 7001,
+          data_bar_ssboe: [cutoffSec - 1, cutoffSec],
+          data_bar_usecs: [0, 0],
+        },
+        { user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] },
+      ];
+    },
+    onSubscribe: (_info, message) => {
+      if (message.symbol !== 'ESH7') return;
+      const pushTrade = (sec: number, usec: number, price: number, size: number, volume: number, isSnapshot = false) =>
+        server.pushTicker('LastTrade', {
+          symbol: 'ESH7',
+          exchange: 'CME',
+          presence_bits: 1 | 8,
+          ...(isSnapshot ? { is_snapshot: true } : {}),
+          trade_price: price,
+          trade_size_64: size,
+          aggressor: 1,
+          volume,
+          ssboe: sec,
+          usecs: usec,
+        });
+      pushTrade(cutoffSec - 10, 0, 6999, 1, 1000, true); // snapshot seed
+      pushTrade(cutoffSec, 500_000, 7001, 2, 1001); // inside cutoff second: already in history seed
+      pushTrade(cutoffSec + 1, 0, 7002, 4, 1005); // buffered live trade after cutoff
+      server.pushTicker('OrderBook', {
+        symbol: 'ESH7',
+        exchange: 'CME',
+        presence_bits: 3,
+        update_type: 3,
+        bid_price: [6999.5],
+        bid_size_64: [5],
+        bid_orders: [1],
+        impl_bid_size_64: [0],
+        ask_price: [6999.75],
+        ask_size_64: [4],
+        ask_orders: [1],
+        impl_ask_size_64: [0],
+        ssboe: cutoffSec,
+        usecs: 0,
+      });
+    },
+  });
+  await server.start();
+  const logger = silent;
+  const provider = new RProtocolProvider({
+    wsUrl: server.url,
+    systemName: 'Rithmic Test',
+    user: 'test-user',
+    password: 'test-pass',
+    symbolMode: 'explicit',
+    symbol: 'ESH7',
+    exchange: 'CME',
+    historyHours: 0.1,
+    periodSec: 60,
+    logger,
+    reconnectBaseMs: 30,
+    reconnectMaxMs: 80,
+    requestTimeoutMs: 1000,
+    historyWaitMs: 800,
+    historyPageLimit: 10,
+  });
+  const config: AppConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    provider: 'rprotocol',
+    logLevel: 'silent',
+    barPeriodSec: 60,
+    historyHours: 0.1,
+    uiPushHz: 20,
+    topBookLevels: 5,
+    maxBars: 5000,
+  };
+  const instance = createApp({ config, provider, logger, now: () => nowMs, sleep: async () => undefined });
+  let ws: WebSocket | undefined;
+  t.after(async () => {
+    try {
+      ws?.terminate();
+    } catch {
+      // ignore
+    }
+    await instance.stop();
+    await server.close();
+  });
+  await instance.start();
+  const port = (instance.httpServer.address() as AddressInfo).port;
+
+  const pollDeadline = Date.now() + 3000;
+  let va: any = null;
+  while (Date.now() < pollDeadline) {
+    const response = await fetch(`http://127.0.0.1:${port}/api/value-area?levels=1`);
+    const body = (await response.json()) as any;
+    va = body.valueArea;
+    if (va && va.totalVolume === 21) break;
+    await sleep(15);
+  }
+  assert.equal(va.sessionDate, '2026-12-16');
+  assert.equal(va.phase, 'accumulating');
+  assert.equal(va.complete, true);
+  assert.equal(va.source, 'rithmic-profile+ticks');
+  assert.equal(va.vpoc, 7000);
+  assert.equal(va.vah, 7001);
+  assert.equal(va.val, 7000);
+  assert.equal(va.totalVolume, 21);
+  assert.deepEqual(va.vpocHistory, [{ timeMs: sessionStartSec * 1000, price: 7000 }]);
+
+  const levelsBody = (await (await fetch(`http://127.0.0.1:${port}/api/value-area?levels=1`)).json()) as any;
+  assert.deepEqual(levelsBody.levels, [
+    { price: 7000, volume: 10 },
+    { price: 7000.5, volume: 2 },
+    { price: 7001, volume: 5 },
+    { price: 7002, volume: 4 },
+  ]);
+
+  const snapshotBody = (await (await fetch(`http://127.0.0.1:${port}/api/snapshot`)).json()) as any;
+  assert.equal(snapshotBody.valueArea.vpoc, 7000);
+  assert.equal(snapshotBody.valueArea.complete, true);
+  assert.deepEqual(snapshotBody.valueArea.vpocHistory, [{ timeMs: sessionStartSec * 1000, price: 7000 }]);
+
+  ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  const wsMessages: any[] = [];
+  ws.on('message', (data) => wsMessages.push(JSON.parse(String(data))));
+  await new Promise<void>((resolve, reject) => {
+    ws?.once('open', () => resolve());
+    ws?.once('error', reject);
+  });
+  const waitForMessage = (predicate: (m: any) => boolean, label: string) =>
+    new Promise<any>((resolve, reject) => {
+      const start = Date.now();
+      const timer = setInterval(() => {
+        const found = wsMessages.find(predicate);
+        if (found) {
+          clearInterval(timer);
+          resolve(found);
+        } else if (Date.now() - start > 1500) {
+          clearInterval(timer);
+          reject(new Error(`Timed out waiting for ${label}`));
+        }
+      }, 10);
+    });
+
+  const initial = await waitForMessage((m) => m.type === 'snapshot', 'valueArea snapshot');
+  assert.equal(initial.snapshot.valueArea.vpoc, 7000);
+  assert.equal(initial.snapshot.valueArea.totalVolume, 21);
+  assert.deepEqual(initial.snapshot.valueArea.vpocHistory, [
+    { timeMs: sessionStartSec * 1000, price: 7000 },
+  ]);
+
+  // Live trade pushes 7002 to 12 contracts -> new VPOC immediately.
+  server.pushTicker('LastTrade', {
+    symbol: 'ESH7',
+    exchange: 'CME',
+    presence_bits: 1 | 8,
+    trade_price: 7002,
+    trade_size_64: 8,
+    aggressor: 1,
+    volume: 1013,
+    ssboe: cutoffSec + 2,
+    usecs: 0,
+  });
+  const updated = await waitForMessage(
+    (m) => m.type === 'state' && m.state.valueArea?.vpoc === 7002 && m.state.valueArea?.totalVolume === 29,
+    'live VPOC update',
+  );
+  assert.equal(updated.state.valueArea.vah, 7002);
+  assert.equal(updated.state.valueArea.val, 7000);
+  assert.equal(updated.state.valueArea.phase, 'accumulating');
+  assert.deepEqual(updated.state.valueArea.vpocHistory, [
+    { timeMs: sessionStartSec * 1000, price: 7000 },
+    { timeMs: (cutoffSec + 2) * 1000, price: 7002 },
+  ]);
+  ws.close();
+});
+
+test('full app: 08:30 CT boundary timer clears the frozen profile and starts a fresh session', async (t) => {
+  const thursdayOpen = Date.UTC(2026, 11, 17, 14, 30, 0); // Thu 08:30:00 CT
+  const wednesdayStartSec = Date.UTC(2026, 11, 16, 14, 30, 0) / 1000;
+  const startReal = Date.now();
+  const startFake = thursdayOpen - 140; // 08:29:59.860 CT
+  const now = () => startFake + (Date.now() - startReal);
+
+  const server = new FakeRithmicServer({
+    historyFrames: (_request, id) => [{ user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] }],
+    volumeProfileFrames: (_request, id) => [
+      {
+        user_msg: [id],
+        rq_handler_rp_code: ['0'],
+        rp_code: [],
+        symbol: 'ESH7',
+        exchange: 'CME',
+        period: '1',
+        marker: wednesdayStartSec + 60,
+        num_trades: 2,
+        volume: 10,
+        bid_volume: 5,
+        ask_volume: 5,
+        open_price: 7000,
+        high_price: 7000,
+        low_price: 7000,
+        close_price: 7000,
+        profile_price: [7000],
+        profile_no_aggressor_volume_64: [0],
+        profile_bid_volume_64: [5],
+        profile_ask_volume_64: [5],
+      },
+      { user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] },
+    ],
+    onSubscribe: (_info, message) => {
+      if (message.symbol !== 'ESH7') return;
+      const sec = Math.floor(now() / 1000);
+      server.pushTicker('OrderBook', {
+        symbol: 'ESH7',
+        exchange: 'CME',
+        presence_bits: 3,
+        update_type: 3,
+        bid_price: [6999.5],
+        bid_size_64: [5],
+        bid_orders: [1],
+        impl_bid_size_64: [0],
+        ask_price: [6999.75],
+        ask_size_64: [4],
+        ask_orders: [1],
+        impl_ask_size_64: [0],
+        ssboe: sec,
+        usecs: 0,
+      });
+    },
+  });
+  await server.start();
+  const provider = new RProtocolProvider({
+    wsUrl: server.url,
+    systemName: 'Rithmic Test',
+    user: 'test-user',
+    password: 'test-pass',
+    symbolMode: 'explicit',
+    symbol: 'ESH7',
+    exchange: 'CME',
+    historyHours: 0.1,
+    periodSec: 60,
+    logger: silent,
+    reconnectBaseMs: 30,
+    reconnectMaxMs: 80,
+    requestTimeoutMs: 1000,
+    historyWaitMs: 800,
+    historyPageLimit: 10,
+  });
+  const config: AppConfig = {
+    host: '127.0.0.1',
+    port: 0,
+    provider: 'rprotocol',
+    logLevel: 'silent',
+    barPeriodSec: 60,
+    historyHours: 0.1,
+    uiPushHz: 20,
+    topBookLevels: 5,
+    maxBars: 5000,
+  };
+  const instance = createApp({ config, provider, logger: silent, now, sleep: async () => undefined });
+  t.after(async () => {
+    await instance.stop();
+    await server.close();
+  });
+  await instance.start();
+  const port = (instance.httpServer.address() as AddressInfo).port;
+  const getValueArea = async () => {
+    const body = (await (await fetch(`http://127.0.0.1:${port}/api/value-area`)).json()) as any;
+    return body.valueArea;
+  };
+
+  let va: any = null;
+  const seedDeadline = Date.now() + 1500;
+  while (Date.now() < seedDeadline) {
+    va = await getValueArea();
+    if (va?.totalVolume === 10) break;
+    await sleep(10);
+  }
+  assert.equal(va.sessionDate, '2026-12-16');
+  assert.equal(va.phase, 'frozen');
+  assert.equal(va.vpoc, 7000);
+  assert.equal(va.complete, true);
+  assert.deepEqual(va.vpocHistory, [{ timeMs: wednesdayStartSec * 1000, price: 7000 }]);
+
+  // The boundary timer fires at 08:30 CT and clears the frozen profile even without a trade.
+  const resetDeadline = Date.now() + 2000;
+  while (Date.now() < resetDeadline) {
+    va = await getValueArea();
+    if (va?.sessionDate === '2026-12-17' && va?.vpoc === null) break;
+    await sleep(15);
+  }
+  assert.equal(va.sessionDate, '2026-12-17');
+  assert.equal(va.phase, 'empty');
+  assert.equal(va.vpoc, null);
+  assert.equal(va.vah, null);
+  assert.equal(va.val, null);
+  assert.equal(va.totalVolume, 0);
+  assert.deepEqual(va.vpocHistory, []);
+
+  // First RTH trade of the new session starts a fresh profile.
+  const tradeSec = Math.floor(now() / 1000) + 1;
+  server.pushTicker('LastTrade', {
+    symbol: 'ESH7',
+    exchange: 'CME',
+    presence_bits: 1 | 8,
+    trade_price: 7010,
+    trade_size_64: 3,
+    aggressor: 1,
+    volume: 3,
+    ssboe: tradeSec,
+    usecs: 0,
+  });
+  const liveDeadline = Date.now() + 1500;
+  while (Date.now() < liveDeadline) {
+    va = await getValueArea();
+    if (va?.sessionDate === '2026-12-17' && va?.vpoc === 7010) break;
+    await sleep(15);
+  }
+  assert.equal(va.sessionDate, '2026-12-17');
+  assert.equal(va.phase, 'accumulating');
+  assert.equal(va.vpoc, 7010);
+  assert.equal(va.vah, 7010);
+  assert.equal(va.val, 7010);
+  assert.equal(va.totalVolume, 3);
+  assert.equal(va.complete, false);
+  assert.equal(va.source, 'live');
+  assert.deepEqual(va.vpocHistory, [{ timeMs: tradeSec * 1000, price: 7010 }]);
+});
+
 test('full app: REST + browser WebSocket snapshot/state/bars, official bar override, UI assets, no secrets', async (t) => {
   const minuteStart = Math.floor(Date.now() / 60_000) * 60;
   const server = new FakeRithmicServer({
@@ -155,20 +540,27 @@ test('full app: REST + browser WebSocket snapshot/state/bars, official bar overr
   const port = (instance.httpServer.address() as AddressInfo).port;
   const base = `http://127.0.0.1:${port}`;
 
-  // Wait for market service to finish history + reach live.
+  // Wait for market service to finish history + reach live (provider status can
+  // flip live just before MarketService emits the history bars).
   let health: any;
+  let initialSnapshot: any = null;
   const pollDeadline = Date.now() + 3000;
   while (Date.now() < pollDeadline) {
     try {
       const response = await fetch(`${base}/api/health`);
       health = await response.json();
-      if (health.state === 'live') break;
+      const snap = await (await fetch(`${base}/api/snapshot`)).json();
+      if (health.state === 'live' && Array.isArray(snap.bars) && snap.bars.length === 2) {
+        initialSnapshot = snap;
+        break;
+      }
     } catch {
       // server may still be binding
     }
     await sleep(20);
   }
   assert.equal(health?.state, 'live');
+  assert.equal(initialSnapshot?.bars.length, 2);
   assert.equal(health.provider, 'rprotocol');
   assert.equal(health.instrument.symbol, 'ESH7');
   assert.equal(health.status.historyAvailable, true);

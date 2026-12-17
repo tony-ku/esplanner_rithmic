@@ -2,13 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildQuoteView,
+  buildVpocStepSeries,
   computeChange,
+  describeValueArea,
   formatCT,
   formatPercent,
   formatPriceValue,
   formatSignedPrice,
   formatVolume,
   mapStatus,
+  planValueAreaLabels,
+  planVpocExtension,
   sessionForEpoch,
 } from '../../public/chart-core.js';
 
@@ -95,6 +99,102 @@ test('buildQuoteView computes quote strip values and spread ticks', () => {
   assert.equal(empty.bid, '—');
   assert.equal(empty.spread, '—');
   assert.equal(empty.volume, '—');
+});
+
+test('planValueAreaLabels emits labels only, merges equal VAH/VAL and avoids overlap/out-of-range', () => {
+  const both = planValueAreaLabels({ vah: 7115, val: 7108, yVah: 100, yVal: 250, height: 400, precision: 2 });
+  assert.deepEqual(both.map((l) => l.text), ['VAH 7115.00', 'VAL 7108.00']);
+  assert.equal(both[0].y, 100);
+  assert.equal(both[1].y, 250);
+
+  const merged = planValueAreaLabels({ vah: 7112.5, val: 7112.5, yVah: 180, yVal: 182, height: 400, precision: 2 });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].kind, 'both');
+  assert.equal(merged[0].text, 'VAH/VAL 7112.50');
+  assert.equal(merged[0].y, 181);
+
+  const tight = planValueAreaLabels({ vah: 7115, val: 7114.75, yVah: 200, yVal: 204, height: 400, precision: 2, minGap: 14 });
+  assert.equal(tight.length, 2);
+  assert.ok(tight[1].y - tight[0].y >= 14 - 0.11);
+
+  const outOfRange = planValueAreaLabels({ vah: 7200, val: 7108, yVah: null, yVal: 250, height: 400, precision: 2 });
+  assert.deepEqual(outOfRange.map((l) => l.text), ['VAL 7108.00']);
+
+  const partial = planValueAreaLabels({ vah: 7115, val: 7108, yVah: 100, yVal: 250, height: 400, precision: 2, partial: true });
+  assert.deepEqual(partial.map((l) => l.text), ['VAH 7115.00*', 'VAL 7108.00*']);
+
+  assert.deepEqual(planValueAreaLabels({ vah: null, val: null, yVah: null, yVal: null, height: 400 }), []);
+});
+
+test('buildVpocStepSeries carries VPOC forward in step data, collapses intra-bar changes and clips to session', () => {
+  const sessionStart = Date.UTC(2026, 11, 17, 14, 30, 0);
+  const sessionEnd = Date.UTC(2026, 11, 17, 22, 0, 0);
+  const s = sessionStart / 1000;
+  const bars = [s - 60, s, s + 60, s + 120, s + 180, sessionEnd / 1000];
+  const data = buildVpocStepSeries({
+    barTimes: bars,
+    barPeriodSec: 60,
+    sessionStartMs: sessionStart,
+    sessionEndMs: sessionEnd,
+    history: [
+      { timeMs: sessionStart + 30_000, price: 7000 },
+      { timeMs: sessionStart + 60_000 + 5_000, price: 7001 },
+      { timeMs: sessionStart + 120_000 + 20_000, price: 7000.5 },
+      { timeMs: sessionStart + 120_000 + 40_000, price: 7002 },
+    ],
+  });
+  assert.deepEqual(data, [
+    { time: s, value: 7000 },
+    { time: s + 60, value: 7001 },
+    { time: s + 120, value: 7002 },
+    { time: s + 180, value: 7002 },
+  ]);
+
+  const lateStart = buildVpocStepSeries({
+    history: [{ timeMs: sessionStart + 60_000, price: 7001 }],
+    barTimes: [s, s + 60, s + 120],
+    sessionStartMs: sessionStart,
+    sessionEndMs: sessionEnd,
+  });
+  assert.deepEqual(lateStart, [
+    { time: s + 60, value: 7001 },
+    { time: s + 120, value: 7001 },
+  ]);
+
+  assert.deepEqual(buildVpocStepSeries({ history: [], barTimes: bars }), []);
+  assert.deepEqual(buildVpocStepSeries({ history: [{ timeMs: sessionStart, price: 7000 }], barTimes: [] }), []);
+});
+
+test('planVpocExtension draws only from the latest VPOC point to the right price scale', () => {
+  assert.deepEqual(
+    planVpocExtension({ y: 120, xStart: 640, width: 1000, scaleWidth: 60, height: 500 }),
+    { left: 640, top: 120, width: 300 },
+  );
+  assert.equal(planVpocExtension({ y: null, xStart: 640, width: 1000, scaleWidth: 60, height: 500 }), null);
+  assert.equal(planVpocExtension({ y: 120, xStart: null, width: 1000, scaleWidth: 60, height: 500 }), null);
+  assert.equal(planVpocExtension({ y: 120, xStart: 950, width: 1000, scaleWidth: 60, height: 500 }), null);
+  assert.equal(planVpocExtension({ y: -4, xStart: 640, width: 1000, scaleWidth: 60, height: 500 }), null);
+  assert.equal(planVpocExtension({ y: 120, xStart: -2, width: 1000, scaleWidth: 60, height: 500 }), null);
+  assert.equal(planVpocExtension({ y: 120, xStart: 640, width: 700, scaleWidth: 60, height: 500 }), null);
+});
+
+test('describeValueArea includes session, phase and completeness', () => {
+  const start = Date.UTC(2026, 11, 17, 14, 30, 0);
+  const end = Date.UTC(2026, 11, 17, 22, 0, 0);
+  const text = describeValueArea({
+    sessionDate: '2026-12-17',
+    sessionStartMs: start,
+    sessionEndMs: end,
+    phase: 'frozen',
+    complete: false,
+    source: 'rithmic-profile',
+  });
+  assert.match(text, /RTH 2026-12-17/);
+  assert.match(text, /08:30–16:00 CT/);
+  assert.match(text, /frozen/);
+  assert.match(text, /partial session/);
+  assert.match(text, /rithmic-profile/);
+  assert.equal(describeValueArea(null), '');
 });
 
 test('mapStatus covers all provider states and browser disconnect override', () => {

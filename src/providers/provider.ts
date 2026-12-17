@@ -7,6 +7,9 @@ import type {
   ProviderStatus,
   Quote,
   Trade,
+  ValueAreaBucket,
+  ValueAreaLevel,
+  ValueAreaSource,
 } from '../domain/types.js';
 
 export class ProviderException extends Error {
@@ -44,6 +47,30 @@ export interface HistoryResult {
   pages: number;
 }
 
+export interface VolumeProfileRequest {
+  symbol: string;
+  exchange: string;
+  /** Inclusive start second. */
+  fromSec: number;
+  /** Inclusive end second. */
+  toSec: number;
+  mode: 'native-first' | 'ticks-only';
+}
+
+export interface VolumeProfileSlice {
+  symbol: string;
+  exchange: string;
+  fromSec: number;
+  toSec: number;
+  levels: ValueAreaLevel[];
+  /** Chronological buckets (native profile minutes and/or aggregated tick minutes). */
+  buckets?: ValueAreaBucket[];
+  complete: boolean;
+  source: ValueAreaSource;
+  pages: number;
+  coverageStartMs?: number;
+}
+
 export interface ProviderSnapshot {
   instrument?: Instrument;
   lastTrade?: Trade;
@@ -57,6 +84,7 @@ export type ProviderEvent =
   | { type: 'quote'; quote: Quote }
   | { type: 'book'; book: BookSnapshot }
   | { type: 'officialBar'; bar: Bar }
+  | { type: 'streamReady'; atMs: number }
   | { type: 'status'; status: ProviderStatus }
   | { type: 'error'; error: ProviderError };
 
@@ -67,6 +95,7 @@ export interface MarketDataProvider {
   start(): Promise<Instrument>;
   stop(): Promise<void>;
   loadHistory(request: HistoryRequest): Promise<HistoryResult>;
+  loadVolumeProfile?(request: VolumeProfileRequest): Promise<VolumeProfileSlice>;
   on(listener: ProviderListener): () => void;
   getStatus(): ProviderStatus;
   getSnapshot(): ProviderSnapshot;

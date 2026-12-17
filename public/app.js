@@ -1,9 +1,13 @@
 import {
   buildQuoteView,
+  buildVpocStepSeries,
+  describeValueArea,
   formatCT,
   formatPriceValue,
   formatVolume,
   mapStatus,
+  planValueAreaLabels,
+  planVpocExtension,
   sessionForEpoch,
 } from './chart-core.js';
 
@@ -31,6 +35,7 @@ const els = {
   chartEmptySub: document.getElementById('chart-empty-sub'),
   tooltip: document.getElementById('ohlc-tooltip'),
   staleBanner: document.getElementById('stale-banner'),
+  vaLabels: document.getElementById('va-labels'),
   lastBar: document.getElementById('last-bar'),
 };
 
@@ -61,12 +66,21 @@ const state = {
   barsByTime: new Map(),
   sortedTimes: [],
   lastSnapshotSeq: 0,
+  valueArea: null,
 };
 
 let chart;
 let candleSeries;
 let volumeSeries;
+let vpocStepSeries = null;
+let lastVpocStepData = [];
 let lastPriceLine = null;
+let vpocLine = null;
+let vpocLinePrice = null;
+let vpocLineTitle = null;
+let valueAreaLabelRaf = 0;
+
+const VPOC_COLOR = '#ffd400';
 
 function initChart() {
   chart = LightweightCharts.createChart(els.chart, {
@@ -114,6 +128,20 @@ function initChart() {
   });
   chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
 
+  // Developing VPOC: yellow step-function line tracing how the VPOC moved.
+  vpocStepSeries = chart.addLineSeries({
+    color: VPOC_COLOR,
+    lineWidth: 2,
+    lineType: LightweightCharts.LineType.WithSteps,
+    priceScaleId: 'right',
+    priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
+    lastValueVisible: false,
+    priceLineVisible: false,
+    crosshairMarkerVisible: false,
+  });
+
+  chart.timeScale().subscribeVisibleLogicalRangeChange(() => scheduleValueAreaLabels());
+
   chart.subscribeCrosshairMove((param) => {
     if (!param || !param.time || !param.point || param.point.x < 0 || param.point.y < 0) {
       els.tooltip.hidden = true;
@@ -154,9 +182,10 @@ function applyInstrument() {
   const tickSize = Number.isFinite(Number(instrument.tickSize)) && Number(instrument.tickSize) > 0
     ? Number(instrument.tickSize)
     : 0.01;
-  candleSeries.applyOptions({
-    priceFormat: { type: 'price', precision, minMove: tickSize },
-  });
+  const priceFormat = { type: 'price', precision, minMove: tickSize };
+  candleSeries.applyOptions({ priceFormat });
+  vpocStepSeries?.applyOptions({ priceFormat });
+  applyValueArea();
 }
 
 function applyBarPeriodNote() {
@@ -210,6 +239,8 @@ function resetBars(bars) {
   updateOverlays();
   updateSessionBadge();
   updateLastBar();
+  applyVpocSteps();
+  scheduleValueAreaLabels();
 }
 
 function upsertBars(incoming) {
@@ -247,6 +278,8 @@ function upsertBars(incoming) {
   updateSessionBadge();
   updateLastBar();
   updatePriceLine();
+  applyVpocSteps();
+  scheduleValueAreaLabels();
 }
 
 function updateOverlays() {
@@ -340,6 +373,145 @@ function updatePriceLine() {
   }
 }
 
+function removeVpocLine() {
+  if (vpocLine) {
+    candleSeries.removePriceLine(vpocLine);
+    vpocLine = null;
+    vpocLinePrice = null;
+    vpocLineTitle = null;
+  }
+}
+
+function applyValueArea() {
+  const va = state.valueArea;
+  if (!va || va.vpoc === null || va.vpoc === undefined || !Number.isFinite(Number(va.vpoc))) {
+    removeVpocLine();
+  } else {
+    const price = Number(va.vpoc);
+    const title = va.complete === false ? 'VPOC (partial)' : 'VPOC';
+    if (!vpocLine) {
+      vpocLine = candleSeries.createPriceLine({
+        price,
+        color: VPOC_COLOR,
+        lineWidth: 2,
+        lineStyle: LightweightCharts.LineStyle.Solid,
+        lineVisible: false,
+        axisLabelVisible: true,
+        title,
+      });
+      vpocLinePrice = price;
+      vpocLineTitle = title;
+    } else if (vpocLinePrice !== price || vpocLineTitle !== title) {
+      vpocLine.applyOptions({ price, title });
+      vpocLinePrice = price;
+      vpocLineTitle = title;
+    }
+  }
+  applyVpocSteps();
+  scheduleValueAreaLabels();
+}
+
+function vpocStepDataEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].time !== b[i].time || a[i].value !== b[i].value) return false;
+  }
+  return true;
+}
+
+function applyVpocSteps() {
+  if (!vpocStepSeries) return;
+  const va = state.valueArea;
+  const data =
+    va && va.vpoc !== null && va.vpoc !== undefined
+      ? buildVpocStepSeries({
+          history: va.vpocHistory,
+          barTimes: state.sortedTimes,
+          barPeriodSec: state.barPeriod,
+          sessionStartMs: va.sessionStartMs,
+          sessionEndMs: va.sessionEndMs,
+        })
+      : [];
+  if (vpocStepDataEqual(data, lastVpocStepData)) return;
+  lastVpocStepData = data;
+  vpocStepSeries.setData(data);
+}
+
+function scheduleValueAreaLabels() {
+  if (valueAreaLabelRaf) return;
+  valueAreaLabelRaf = window.requestAnimationFrame(() => {
+    valueAreaLabelRaf = 0;
+    updateValueAreaLabels();
+  });
+}
+
+function updateValueAreaLabels() {
+  if (!els.vaLabels || !candleSeries) return;
+  const va = state.valueArea;
+  if (!va) {
+    els.vaLabels.replaceChildren();
+    return;
+  }
+  const height = els.chart.clientHeight;
+  if (!height) return;
+  const precision = precisionFor();
+  const scaleWidth =
+    typeof chart.priceScale('right').width === 'function' ? chart.priceScale('right').width() : 64;
+  const nodes = [];
+
+  // Short current-VPOC extension from the latest developing-VPOC point to the
+  // right price scale (the built-in price line only supplies the axis label).
+  if (lastVpocStepData.length > 0) {
+    const lastStep = lastVpocStepData[lastVpocStepData.length - 1];
+    const yVpoc = candleSeries.priceToCoordinate(Number(lastStep.value));
+    const xStart = chart.timeScale().timeToCoordinate(lastStep.time);
+    const segment = planVpocExtension({
+      y: yVpoc,
+      xStart,
+      width: els.chart.clientWidth,
+      scaleWidth,
+      height,
+    });
+    if (segment) {
+      const line = document.createElement('div');
+      line.className = 'vpoc-ext';
+      line.style.left = `${segment.left}px`;
+      line.style.top = `${segment.top}px`;
+      line.style.width = `${segment.width}px`;
+      nodes.push(line);
+    }
+  }
+
+  const yVah =
+    va.vah !== null && va.vah !== undefined && Number.isFinite(Number(va.vah))
+      ? candleSeries.priceToCoordinate(Number(va.vah))
+      : null;
+  const yVal =
+    va.val !== null && va.val !== undefined && Number.isFinite(Number(va.val))
+      ? candleSeries.priceToCoordinate(Number(va.val))
+      : null;
+  const layouts = planValueAreaLabels({
+    vah: va.vah,
+    val: va.val,
+    yVah,
+    yVal,
+    height,
+    precision,
+    partial: va.complete === false,
+  });
+  const title = describeValueArea(va);
+  for (const item of layouts) {
+    const div = document.createElement('div');
+    div.className = `va-label va-${item.kind}`;
+    div.textContent = item.text;
+    div.style.top = `${item.y}px`;
+    div.style.right = `${Math.max(56, scaleWidth + 10)}px`;
+    if (title) div.title = title;
+    nodes.push(div);
+  }
+  els.vaLabels.replaceChildren(...nodes);
+}
+
 function renderQuoteAndStatus() {
   const view = currentQuoteView();
   els.qLast.textContent = view.last;
@@ -405,6 +577,7 @@ function applyStatePayload(payload) {
   state.lastTrade = payload.lastTrade || null;
   state.quote = payload.quote || null;
   state.providerStatus = payload.status || null;
+  state.valueArea = payload.valueArea || null;
   if (Number.isFinite(Number(payload.barPeriod)) && Number(payload.barPeriod) > 0) {
     const nextPeriod = Number(payload.barPeriod);
     if (nextPeriod !== state.barPeriod) {
@@ -417,6 +590,7 @@ function applyStatePayload(payload) {
   updateSessionBadge();
   updateLastBar();
   updatePriceLine();
+  applyValueArea();
   renderQuoteAndStatus();
 }
 
@@ -426,6 +600,7 @@ function handleSnapshot(snapshot) {
   state.lastTrade = snapshot.lastTrade || null;
   state.quote = snapshot.quote || null;
   state.providerStatus = snapshot.status || null;
+  state.valueArea = snapshot.valueArea || null;
   if (Number.isFinite(Number(snapshot.barPeriod))) state.barPeriod = Number(snapshot.barPeriod);
   if (Number.isFinite(Number(snapshot.serverTime))) state.serverTime = Number(snapshot.serverTime);
   if (Number.isFinite(Number(snapshot.seq))) state.lastSnapshotSeq = Number(snapshot.seq);
@@ -433,6 +608,7 @@ function handleSnapshot(snapshot) {
   applyBarPeriodNote();
   resetBars(snapshot.bars || []);
   updatePriceLine();
+  applyValueArea();
   renderQuoteAndStatus();
 }
 
@@ -529,6 +705,11 @@ function boot() {
   applyBarPeriodNote();
   renderQuoteAndStatus();
   updateSessionBadge();
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(() => scheduleValueAreaLabels());
+    observer.observe(els.chart);
+  }
+  window.addEventListener('resize', scheduleValueAreaLabels);
   setInterval(updateFeedMeta, 1000);
   connect();
 }

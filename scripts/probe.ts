@@ -4,6 +4,7 @@ import path from 'node:path';
 import { loadConfig, type AppConfig } from '../src/config.js';
 import { createLogger } from '../src/logging.js';
 import { findProjectRoot, resolveProjectPath } from '../src/paths.js';
+import { getRthSession, VolumeProfileEngine } from '../src/domain/valueArea.js';
 import { discoverGateways, discoverSystems } from '../src/providers/rprotocol/discovery.js';
 import { RProtocolProvider } from '../src/providers/rprotocol/rprotocolProvider.js';
 import type { ProviderEvent } from '../src/providers/provider.js';
@@ -17,8 +18,9 @@ function usage(): void {
       '  --systems                         List Rithmic systems from RITHMIC_WS_URL (template 16/17)',
       '  --gateways [--system NAME]        List gateways for a system (template 20/21)',
       '  --markets [--seconds N]           Log in, subscribe LAST_TRADE|BBO|ORDER_BOOK, print sanitized events',
+      '  --profile                         Load the current/frozen RTH volume profile (native 208/209, tick 206/207 fallback)',
       '',
-      'Environment: RITHMIC_WS_URL and RITHMIC_CA_FILE for discovery; full R|Protocol .env for --markets.',
+      'Environment: RITHMIC_WS_URL and RITHMIC_CA_FILE for discovery; full R|Protocol .env for --markets/--profile.',
       'Credentials are read from .env only and are never printed.',
       '',
     ].join('\n'),
@@ -190,6 +192,81 @@ async function runMarkets(args: string[]): Promise<void> {
   );
 }
 
+async function runProfile(): Promise<void> {
+  const config: AppConfig = loadConfig(process.env);
+  if (config.provider !== 'rprotocol' || !config.rprotocol) {
+    throw new Error('probe --profile requires DATA_PROVIDER=rprotocol');
+  }
+  const logger = createLogger(config.logLevel === 'silent' ? 'info' : config.logLevel, 'probe');
+  const r = config.rprotocol;
+  const provider = new RProtocolProvider({
+    wsUrl: r.wsUrl,
+    caFile: r.caFile,
+    systemName: r.systemName,
+    user: r.user,
+    password: r.password,
+    appName: r.appName,
+    appVersion: r.appVersion,
+    symbolMode: r.symbolMode,
+    symbol: r.symbol,
+    exchange: r.exchange,
+    fallbackTickSize: r.fallbackTickSize,
+    historyHours: config.historyHours,
+    periodSec: config.barPeriodSec,
+    logger,
+    reconnectBaseMs: r.reconnectBaseMs,
+    reconnectMaxMs: r.reconnectMaxMs,
+    historyWaitMs: r.historyWaitMs,
+  });
+
+  try {
+    const instrument = await provider.start();
+    const nowMs = Date.now();
+    const session = getRthSession(nowMs);
+    let fromSec: number;
+    let toSec: number;
+    if (session.phase === 'accumulating') {
+      fromSec = Math.ceil(session.sessionStartMs / 1000);
+      toSec = Math.floor(nowMs / 1000);
+    } else {
+      fromSec = Math.floor(session.sessionStartMs / 1000);
+      toSec = Math.floor(session.sessionEndMs / 1000) - 1;
+    }
+    process.stdout.write(
+      `Profile session ${session.sessionDate} (${session.phase}) ${new Date(session.sessionStartMs).toISOString()} .. ${new Date(session.sessionEndMs).toISOString()}\n`,
+    );
+    const slice = await provider.loadVolumeProfile({
+      symbol: instrument.symbol,
+      exchange: instrument.exchange,
+      fromSec,
+      toSec,
+      mode: 'native-first',
+    });
+    const engine = new VolumeProfileEngine({ tickSize: instrument.tickSize, now: () => nowMs });
+    engine.seed({
+      levels: slice.levels,
+      buckets: slice.buckets,
+      nowMs,
+      session,
+      complete: slice.complete,
+      source: slice.source,
+      coverageStartMs: slice.complete ? session.sessionStartMs : undefined,
+    });
+    const snapshot = engine.getSnapshot();
+    const topLevels = [...slice.levels].sort((a, b) => b.volume - a.volume).slice(0, 8);
+    process.stdout.write(
+      [
+        `Source: ${slice.source} complete=${slice.complete} priceLevels=${slice.levels.length} totalVolume=${snapshot.totalVolume}`,
+        `VPOC=${snapshot.vpoc ?? '—'} VAH=${snapshot.vah ?? '—'} VAL=${snapshot.val ?? '—'}`,
+        `Top price levels: ${topLevels.map((level) => `${level.price}x${level.volume}`).join(', ') || '—'}`,
+        '',
+      ].join('\n'),
+    );
+  } finally {
+    await provider.stop().catch(() => undefined);
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
@@ -206,6 +283,10 @@ async function main(): Promise<void> {
   }
   if (args.includes('--markets')) {
     await runMarkets(args);
+    return;
+  }
+  if (args.includes('--profile')) {
+    await runProfile();
     return;
   }
   usage();

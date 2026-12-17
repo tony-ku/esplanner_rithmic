@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import type { Logger } from '../../logging.js';
 import { BookEngine } from '../../domain/bookEngine.js';
-import { decimalsForTickSize } from '../../domain/price.js';
+import { decimalsForTickSize, priceToTicks, ticksToPrice } from '../../domain/price.js';
 import { QuoteState } from '../../domain/quoteState.js';
 import { TRADE_PRESENCE, TradeState, chooseEventTimeMs, type TradeStateApplyResult } from '../../domain/tradeState.js';
 import type {
@@ -14,6 +14,8 @@ import type {
   ProviderStatus,
   Quote,
   Trade,
+  ValueAreaBucket,
+  ValueAreaLevel,
 } from '../../domain/types.js';
 import {
   ProviderEventBus,
@@ -23,13 +25,17 @@ import {
   type MarketDataProvider,
   type ProviderListener,
   type ProviderSnapshot,
+  type VolumeProfileRequest,
+  type VolumeProfileSlice,
 } from '../provider.js';
 import {
   decodeFrontMonthContract,
   decodeLastTrade,
   decodeOrderBook,
   decodeReferenceData,
+  decodeTickBarReplay,
   decodeTimeBar,
+  decodeVolumeProfileMinuteBar,
   decodeBestBidOffer,
   instrumentFromReference,
   type ReferenceData,
@@ -37,6 +43,7 @@ import {
 import type { DecodedFrame } from './framing.js';
 import {
   isReplayTerminalFrame,
+  isReplayTruncationNotice,
   replayHistory,
   type HistoryPageRequest,
 } from './history.js';
@@ -47,8 +54,11 @@ import {
   buildFrontMonthPayload,
   buildMarketDataUpdatePayload,
   buildReferenceDataPayload,
+  buildResumeBarsPayload,
+  buildTickBarReplayPayload,
   buildTimeBarReplayPayload,
   buildTimeBarUpdatePayload,
+  buildVolumeProfileRequestPayload,
 } from './messages.js';
 import type { ProtoObject } from './proto.js';
 import { PlantConnection } from './plantConnection.js';
@@ -84,6 +94,17 @@ interface ReplayCollector {
   resolve: (frames: ProtoObject[]) => void;
   reject: (error: ProviderException) => void;
   timer: NodeJS.Timeout;
+}
+
+interface StreamCollector {
+  id: string;
+  kind: 'tick' | 'profile';
+  onData: (message: ProtoObject) => void;
+  resolve: () => void;
+  reject: (error: ProviderException) => void;
+  timer: NodeJS.Timeout;
+  idleTimeoutMs: number;
+  usedResumeKeys: Set<string>;
 }
 
 function toProviderException(error: unknown, fallbackCode: string, fallbackRetryable: boolean): ProviderException {
@@ -137,6 +158,7 @@ export class RProtocolProvider implements MarketDataProvider {
   private instrumentEmitted = false;
   private readonly historyWaiters = new Set<() => void>();
   private readonly replayCollectors = new Map<string, ReplayCollector>();
+  private readonly streamCollectors = new Map<string, StreamCollector>();
   private status: ProviderStatus;
 
   constructor(options: RProtocolProviderOptions) {
@@ -393,6 +415,398 @@ export class RProtocolProvider implements MarketDataProvider {
     }
   }
 
+  async loadVolumeProfile(request: VolumeProfileRequest): Promise<VolumeProfileSlice> {
+    const symbol = request.symbol.toUpperCase();
+    const exchange = request.exchange.toUpperCase();
+    const fromSec = Math.floor(request.fromSec);
+    const toSec = Math.floor(request.toSec);
+    if (!Number.isFinite(fromSec) || !Number.isFinite(toSec) || toSec < fromSec) {
+      return {
+        symbol,
+        exchange,
+        fromSec,
+        toSec,
+        levels: [],
+        buckets: [],
+        complete: true,
+        source: request.mode === 'ticks-only' ? 'rithmic-ticks' : 'rithmic-profile',
+        pages: 0,
+      };
+    }
+
+    if (!this.history.isReady()) {
+      const ready = await this.waitForHistoryReady(Math.min(this.opts.historyWaitMs ?? 8000, 3000));
+      if (!ready) {
+        throw new ProviderException('HISTORY_NOT_READY', 'History Plant is not ready for volume profile', true);
+      }
+    }
+
+    if (request.mode === 'ticks-only') {
+      const tick = await this.loadTickProfile(symbol, exchange, fromSec, toSec);
+      return {
+        symbol,
+        exchange,
+        fromSec,
+        toSec,
+        levels: tick.levels,
+        buckets: tick.buckets,
+        complete: true,
+        source: 'rithmic-ticks',
+        pages: 1,
+      };
+    }
+
+    // Native minute profiles cover complete minutes; the current partial minute
+    // (or any non-minute tail) is filled with 1-tick replay. If the native
+    // endpoint is unavailable/empty/invalid, fall back to full tick replay.
+    const nativeEndSec = Math.floor((toSec + 1) / 60) * 60;
+    if (nativeEndSec <= fromSec) {
+      const tick = await this.loadTickProfile(symbol, exchange, fromSec, toSec);
+      return {
+        symbol,
+        exchange,
+        fromSec,
+        toSec,
+        levels: tick.levels,
+        buckets: tick.buckets,
+        complete: true,
+        source: 'rithmic-ticks',
+        pages: 1,
+      };
+    }
+
+    const tickSize = this.profileTickSize();
+    try {
+      const native = await this.loadNativeProfile(symbol, exchange, fromSec, nativeEndSec);
+      const merged = new Map<number, number>();
+      this.mergeProfileLevels(merged, native.levels, tickSize);
+      let usedTicks = false;
+      let tickBuckets: ValueAreaBucket[] = [];
+      const remainderStart = Math.max(fromSec, nativeEndSec);
+      if (remainderStart <= toSec) {
+        const tick = await this.loadTickProfile(symbol, exchange, remainderStart, toSec);
+        this.mergeProfileLevels(merged, tick.levels, tickSize);
+        tickBuckets = tick.buckets;
+        usedTicks = true;
+      }
+      return {
+        symbol,
+        exchange,
+        fromSec,
+        toSec,
+        levels: this.profileMapToLevels(merged, tickSize),
+        buckets: this.combineBuckets(tickSize, native.buckets, tickBuckets),
+        complete: true,
+        source: usedTicks ? 'rithmic-profile+ticks' : 'rithmic-profile',
+        pages: 1,
+      };
+    } catch (error) {
+      const pe = toProviderException(error, 'PROFILE_NATIVE_FAILED', true);
+      this.logger.warn('Rithmic volume-profile minutes unavailable; falling back to 1-tick replay', {
+        code: pe.code,
+        error: pe.message,
+        fromSec,
+        toSec,
+      });
+      const tick = await this.loadTickProfile(symbol, exchange, fromSec, toSec);
+      return {
+        symbol,
+        exchange,
+        fromSec,
+        toSec,
+        levels: tick.levels,
+        buckets: tick.buckets,
+        complete: true,
+        source: 'rithmic-ticks',
+        pages: 1,
+      };
+    }
+  }
+
+  private profileTickSize(): number {
+    const tickSize = this.instrumentValue?.tickSize;
+    if (!tickSize || !Number.isFinite(tickSize) || tickSize <= 0) {
+      throw new ProviderException('NO_INSTRUMENT', 'Instrument tick size is unavailable for volume profile', false);
+    }
+    return tickSize;
+  }
+
+  private mergeProfileLevels(target: Map<number, number>, levels: ValueAreaLevel[], tickSize: number): void {
+    for (const level of levels) {
+      if (!Number.isFinite(level.price) || level.price <= 0) continue;
+      if (!Number.isFinite(level.volume) || level.volume <= 0) continue;
+      const tick = priceToTicks(level.price, tickSize);
+      target.set(tick, (target.get(tick) ?? 0) + level.volume);
+    }
+  }
+
+  private profileMapToLevels(map: Map<number, number>, tickSize: number): ValueAreaLevel[] {
+    const precision = decimalsForTickSize(tickSize);
+    return [...map.keys()]
+      .sort((a, b) => a - b)
+      .map((tick) => ({ price: ticksToPrice(tick, tickSize, precision), volume: map.get(tick) as number }));
+  }
+
+  private bucketMapsToBuckets(
+    bucketMaps: Map<number, Map<number, number>>,
+    tickSize: number,
+  ): ValueAreaBucket[] {
+    return [...bucketMaps.entries()]
+      .filter(([timeSec, map]) => Number.isFinite(timeSec) && map.size > 0)
+      .sort((a, b) => a[0] - b[0])
+      .map(([timeSec, map]) => ({
+        timeSec,
+        levels: this.profileMapToLevels(map, tickSize),
+      }));
+  }
+
+  private combineBuckets(tickSize: number, ...lists: ValueAreaBucket[][]): ValueAreaBucket[] {
+    const byTime = new Map<number, Map<number, number>>();
+    for (const list of lists) {
+      for (const bucket of list) {
+        if (!Number.isFinite(bucket.timeSec) || !Array.isArray(bucket.levels)) continue;
+        let target = byTime.get(bucket.timeSec);
+        if (!target) {
+          target = new Map<number, number>();
+          byTime.set(bucket.timeSec, target);
+        }
+        this.mergeProfileLevels(target, bucket.levels, tickSize);
+      }
+    }
+    return this.bucketMapsToBuckets(byTime, tickSize);
+  }
+
+  private async loadNativeProfile(
+    symbol: string,
+    exchange: string,
+    fromSec: number,
+    nativeEndSecExclusive: number,
+  ): Promise<{ levels: ValueAreaLevel[]; buckets: ValueAreaBucket[] }> {
+    const tickSize = this.profileTickSize();
+    const map = new Map<number, number>();
+    const bucketMaps = new Map<number, Map<number, number>>();
+    let framesInWindow = 0;
+    let invalidFrames = 0;
+
+    await this.requestStreamReplay(
+      'profile',
+      'RequestVolumeProfileMinuteBars',
+      buildVolumeProfileRequestPayload({
+        symbol,
+        exchange,
+        fromSec,
+        // Ask one minute past the boundary and filter by open time so either
+        // server-side boundary convention still includes every completed minute.
+        toSec: nativeEndSecExclusive + 60,
+        userMaxCount: 10000,
+        resumeBars: true,
+      }),
+      (message) => {
+        if (typeof message.marker !== 'number' || message.marker <= 0) return;
+        const bar = decodeVolumeProfileMinuteBar(message, 60);
+        if (!bar) {
+          invalidFrames += 1;
+          return;
+        }
+        if (bar.time < fromSec || bar.time >= nativeEndSecExclusive) return;
+        framesInWindow += 1;
+        if (bar.reportedVolume > 0 && bar.profileVolume <= 0) {
+          invalidFrames += 1;
+          return;
+        }
+        this.mergeProfileLevels(map, bar.levels, tickSize);
+        let bucket = bucketMaps.get(bar.time);
+        if (!bucket) {
+          bucket = new Map<number, number>();
+          bucketMaps.set(bar.time, bucket);
+        }
+        this.mergeProfileLevels(bucket, bar.levels, tickSize);
+      },
+      30000,
+    );
+
+    if (invalidFrames > 0) {
+      throw new ProviderException('PROFILE_INVALID', 'Volume-profile minutes contained invalid/empty profile arrays', true);
+    }
+    if (framesInWindow === 0) {
+      throw new ProviderException('PROFILE_NO_DATA', 'No native volume-profile minutes returned', true);
+    }
+    return {
+      levels: this.profileMapToLevels(map, tickSize),
+      buckets: this.bucketMapsToBuckets(bucketMaps, tickSize),
+    };
+  }
+
+  private async loadTickProfile(
+    symbol: string,
+    exchange: string,
+    fromSec: number,
+    toSec: number,
+  ): Promise<{ levels: ValueAreaLevel[]; prints: number; buckets: ValueAreaBucket[] }> {
+    const tickSize = this.profileTickSize();
+    const map = new Map<number, number>();
+    const bucketMaps = new Map<number, Map<number, number>>();
+    let prints = 0;
+    const minTimeMs = fromSec * 1000;
+    const maxTimeMs = (toSec + 1) * 1000 - 1;
+
+    await this.requestStreamReplay(
+      'tick',
+      'RequestTickBarReplay',
+      buildTickBarReplayPayload({
+        symbol,
+        exchange,
+        fromSec,
+        toSec,
+        resumeBars: true,
+      }),
+      (message) => {
+        const print = decodeTickBarReplay(message);
+        if (!print) return;
+        if (print.timeMs < minTimeMs || print.timeMs > maxTimeMs) return;
+        prints += 1;
+        const tick = priceToTicks(print.price, tickSize);
+        map.set(tick, (map.get(tick) ?? 0) + print.size);
+        const bucketSec = Math.floor(print.timeMs / 60_000) * 60;
+        let bucket = bucketMaps.get(bucketSec);
+        if (!bucket) {
+          bucket = new Map<number, number>();
+          bucketMaps.set(bucketSec, bucket);
+        }
+        bucket.set(tick, (bucket.get(tick) ?? 0) + print.size);
+      },
+      20000,
+    );
+
+    return {
+      levels: this.profileMapToLevels(map, tickSize),
+      prints,
+      buckets: this.bucketMapsToBuckets(bucketMaps, tickSize),
+    };
+  }
+
+  private requestStreamReplay(
+    kind: 'tick' | 'profile',
+    typeName: string,
+    payload: ProtoObject,
+    onData: (message: ProtoObject) => void,
+    idleTimeoutMs = 20000,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const transport = this.history;
+      if (!transport.isReady()) {
+        reject(new ProviderException('HISTORY_NOT_READY', 'History Plant is not ready', true));
+        return;
+      }
+      const id = transport.allocateRequestId(kind === 'tick' ? 'ticks' : 'profile');
+      const collector: StreamCollector = {
+        id,
+        kind,
+        onData,
+        resolve,
+        reject,
+        idleTimeoutMs,
+        usedResumeKeys: new Set<string>(),
+        timer: setTimeout(() => undefined, 0),
+      };
+      this.resetStreamTimer(collector);
+      this.streamCollectors.set(id, collector);
+      transport.sendWithRequestId(typeName, payload, id).catch((error: unknown) => {
+        this.failStreamCollector(collector, toProviderException(error, 'HISTORY_SEND_FAILED', true));
+      });
+    });
+  }
+
+  private resetStreamTimer(collector: StreamCollector): void {
+    clearTimeout(collector.timer);
+    collector.timer = setTimeout(() => {
+      if (this.streamCollectors.delete(collector.id)) {
+        collector.reject(
+          new ProviderException(
+            'HISTORY_TIMEOUT',
+            `Streaming history replay timed out after ${collector.idleTimeoutMs}ms of inactivity`,
+            true,
+          ),
+        );
+      }
+    }, collector.idleTimeoutMs);
+  }
+
+  private failStreamCollector(collector: StreamCollector, error: ProviderException): void {
+    if (!this.streamCollectors.delete(collector.id)) return;
+    clearTimeout(collector.timer);
+    collector.reject(error);
+  }
+
+  private handleStreamReplayFrame(kind: 'tick' | 'profile', message: ProtoObject): void {
+    let id: string | undefined;
+    if (Array.isArray(message.user_msg) && message.user_msg.length > 0) {
+      id = String(message.user_msg[0]);
+    }
+    let collector = id ? this.streamCollectors.get(id) : undefined;
+    if (collector && collector.kind !== kind) collector = undefined;
+    if (!collector) {
+      const matches = [...this.streamCollectors.values()].filter((entry) => entry.kind === kind);
+      if (matches.length === 1) {
+        collector = matches[0];
+        id = collector.id;
+      }
+    }
+    if (!collector || !id) {
+      this.logger.debug('Ignoring streaming history frame with no matching collector', { kind });
+      return;
+    }
+    this.resetStreamTimer(collector);
+
+    if (isReplayTerminalFrame(message)) {
+      clearTimeout(collector.timer);
+      this.streamCollectors.delete(id);
+      const rp = rpCodeArray(message.rp_code);
+      if (isRpSuccess(rp) || rp[0] === '7') {
+        collector.resolve();
+      } else {
+        collector.reject(
+          rpFailure(rp, kind === 'tick' ? 'Tick replay failed' : 'Volume profile replay failed', true),
+        );
+      }
+      return;
+    }
+
+    if (isReplayTruncationNotice(message)) {
+      const key = String(message.request_key);
+      if (collector.usedResumeKeys.has(key)) return;
+      collector.usedResumeKeys.add(key);
+      void this.resumeStreamReplay(collector, key);
+      return;
+    }
+
+    collector.usedResumeKeys.clear();
+    try {
+      collector.onData(message);
+    } catch (error) {
+      this.failStreamCollector(
+        collector,
+        toProviderException(error, 'HISTORY_DECODE_FAILED', true),
+      );
+    }
+  }
+
+  private async resumeStreamReplay(collector: StreamCollector, requestKey: string): Promise<void> {
+    try {
+      const ack = await this.history.request('RequestResumeBars', buildResumeBarsPayload(requestKey), {
+        expectTemplateId: 211,
+        timeoutMs: this.opts.requestTimeoutMs ?? 15000,
+      });
+      const rp = rpCodeArray(ack.rp_code);
+      if (!isRpSuccess(rp) && rp[0] !== '7') {
+        throw rpFailure(rp, 'Resume bars request rejected', true);
+      }
+      this.logger.debug('Requested streaming history continuation', { requestKey });
+    } catch (error) {
+      this.failStreamCollector(collector, toProviderException(error, 'HISTORY_RESUME_FAILED', true));
+    }
+  }
+
   private loadCa(options: RProtocolProviderOptions): Buffer | undefined {
     if (!options.caFile) {
       if (options.wsUrl.startsWith('wss://')) {
@@ -485,6 +899,7 @@ export class RProtocolProvider implements MarketDataProvider {
         symbol: this.targetSymbol,
         exchange: this.targetExchange,
       });
+      this.bus.emit({ type: 'streamReady', atMs: Date.now() });
     } catch (error) {
       const pe = toProviderException(error, 'SUBSCRIPTION_FAILED', false);
       if (firstConnect) throw pe;
@@ -761,6 +1176,14 @@ export class RProtocolProvider implements MarketDataProvider {
       this.handleTimeBarReplayFrame(message);
       return;
     }
+    if (frame.templateId === 207) {
+      this.handleStreamReplayFrame('tick', message);
+      return;
+    }
+    if (frame.templateId === 209) {
+      this.handleStreamReplayFrame('profile', message);
+      return;
+    }
     if (frame.templateId === 250) {
       try {
         if (!this.matchesTarget(message.symbol, message.exchange)) return;
@@ -848,6 +1271,11 @@ export class RProtocolProvider implements MarketDataProvider {
       collector.reject(error);
     }
     this.replayCollectors.clear();
+    for (const collector of this.streamCollectors.values()) {
+      clearTimeout(collector.timer);
+      collector.reject(error);
+    }
+    this.streamCollectors.clear();
   }
 
   private updateWatermarkFromBars(bars: Bar[]): void {

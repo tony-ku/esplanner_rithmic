@@ -76,6 +76,44 @@ export interface BookSnapshot {
 export type BarStatus = 'live' | 'official';
 export type BarSource = 'ticks' | 'rithmic-history' | 'rithmic-live';
 
+export type ValueAreaSource = 'rithmic-profile' | 'rithmic-ticks' | 'rithmic-profile+ticks' | 'live';
+export type ValueAreaPhase = 'empty' | 'accumulating' | 'frozen';
+
+export interface ValueAreaSnapshot {
+  vpoc: number | null;
+  vah: number | null;
+  val: number | null;
+  totalVolume: number;
+  sessionDate?: string;
+  sessionStartMs?: number;
+  sessionEndMs?: number;
+  phase: ValueAreaPhase;
+  complete: boolean;
+  coverageStartMs?: number;
+  source: ValueAreaSource;
+  updatedAt: number;
+  /** Developing VPOC step transitions in time order (only when the level changes). */
+  vpocHistory: ValueAreaVpocStep[];
+}
+
+export interface ValueAreaVpocStep {
+  /** Transition timestamp, UTC epoch milliseconds. */
+  timeMs: number;
+  price: number;
+}
+
+export interface ValueAreaLevel {
+  price: number;
+  volume: number;
+}
+
+/** Chronological volume-at-price bucket used to reconstruct the developing VPOC. */
+export interface ValueAreaBucket {
+  /** Bucket open time, UTC epoch seconds. */
+  timeSec: number;
+  levels: ValueAreaLevel[];
+}
+
 export interface Bar {
   time: number; // bar open, UTC epoch seconds
   open: number;
@@ -138,6 +176,7 @@ export interface PublicState {
   lastTrade?: Trade;
   quote?: Quote;
   book?: BookSnapshot;
+  valueArea?: ValueAreaSnapshot;
   status: ProviderStatus;
   barPeriod: number;
   serverTime: number;

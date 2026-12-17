@@ -1,4 +1,5 @@
 import { BarEngine } from './barEngine.js';
+import { VolumeProfileEngine, type RthSessionInfo } from './valueArea.js';
 import type {
   Bar,
   BookSnapshot,
@@ -9,6 +10,10 @@ import type {
   PublicState,
   Quote,
   Trade,
+  ValueAreaBucket,
+  ValueAreaLevel,
+  ValueAreaSnapshot,
+  ValueAreaSource,
 } from './types.js';
 
 export interface MarketStateOptions {
@@ -16,6 +21,8 @@ export interface MarketStateOptions {
   periodSec: number;
   maxBars?: number;
   topBookLevels?: number;
+  valueAreaPercent?: number;
+  now?: () => number;
 }
 
 function trimBook(book: BookSnapshot | undefined, depth: number): BookSnapshot | undefined {
@@ -30,15 +37,21 @@ function trimBook(book: BookSnapshot | undefined, depth: number): BookSnapshot |
 export class MarketState {
   readonly barEngine: BarEngine;
   private readonly topBookLevels: number;
+  private readonly valueAreaPercent: number;
+  private readonly now: () => number;
   private instrumentValue?: Instrument;
   private lastTradeValue?: Trade;
   private quoteValue?: Quote;
   private bookValue?: BookSnapshot;
+  private profileEngine?: VolumeProfileEngine;
+  private profileInstrumentKey?: string;
   private statusValue: ProviderStatus;
 
   constructor(options: MarketStateOptions) {
     this.barEngine = new BarEngine(options.periodSec, options.maxBars ?? 20000);
     this.topBookLevels = options.topBookLevels ?? 10;
+    this.valueAreaPercent = options.valueAreaPercent ?? 0.7;
+    this.now = options.now ?? (() => Date.now());
     this.statusValue = {
       provider: options.provider,
       state: 'idle',
@@ -68,6 +81,61 @@ export class MarketState {
 
   setInstrument(instrument: Instrument): void {
     this.instrumentValue = instrument;
+    const instrumentKey = `${instrument.symbol}/${instrument.exchange}/${instrument.tickSize}`;
+    if (!this.profileEngine || this.profileInstrumentKey !== instrumentKey) {
+      this.profileInstrumentKey = instrumentKey;
+      this.profileEngine = new VolumeProfileEngine({
+        tickSize: instrument.tickSize,
+        valueAreaPercent: this.valueAreaPercent,
+        now: this.now,
+      });
+    }
+  }
+
+  get profile(): VolumeProfileEngine | undefined {
+    return this.profileEngine;
+  }
+
+  getValueArea(): ValueAreaSnapshot | undefined {
+    return this.profileEngine?.getSnapshot();
+  }
+
+  getValueAreaLevels(): ValueAreaLevel[] {
+    return this.profileEngine?.getLevels() ?? [];
+  }
+
+  addProfileTrade(trade: Trade): void {
+    if (!this.profileEngine || trade.isSnapshot) return;
+    this.profileEngine.addTrade(trade.price, trade.size, trade.eventTimeMs, this.now());
+  }
+
+  seedValueArea(input: {
+    levels: ValueAreaLevel[];
+    buckets?: ValueAreaBucket[];
+    complete: boolean;
+    source: ValueAreaSource;
+    coverageStartMs?: number;
+    session?: RthSessionInfo;
+    nowMs?: number;
+  }): void {
+    if (!this.profileEngine) return;
+    this.profileEngine.seed({
+      levels: input.levels,
+      buckets: input.buckets,
+      complete: input.complete,
+      source: input.source,
+      coverageStartMs: input.coverageStartMs,
+      session: input.session,
+      nowMs: input.nowMs ?? this.now(),
+    });
+  }
+
+  advanceProfileClock(nowMs: number = this.now()): boolean {
+    return this.profileEngine?.advanceClock(nowMs) ?? false;
+  }
+
+  getNextProfileBoundaryMs(): number | undefined {
+    return this.profileEngine?.getNextBoundaryMs(this.now());
   }
 
   setStatus(status: ProviderStatus): void {
@@ -127,6 +195,8 @@ export class MarketState {
     if (this.quoteValue) state.quote = { ...this.quoteValue };
     const book = trimBook(this.bookValue, bookDepth);
     if (book) state.book = book;
+    const valueArea = this.profileEngine?.getSnapshot();
+    if (valueArea) state.valueArea = valueArea;
     return state;
   }
 

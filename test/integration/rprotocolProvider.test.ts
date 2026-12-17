@@ -519,6 +519,234 @@ test('history replay failure degrades status while live ticks keep streaming', a
   await provider.stop();
 });
 
+function profileMinuteFrame(marker: number, prices: number[], bidVolumes: number[], askVolumes: number[], id: string) {
+  const volume = bidVolumes.reduce((a, b) => a + b, 0) + askVolumes.reduce((a, b) => a + b, 0);
+  return {
+    user_msg: [id],
+    rq_handler_rp_code: ['0'],
+    rp_code: [],
+    symbol: 'ESH7',
+    exchange: 'CME',
+    period: '1',
+    marker,
+    num_trades: prices.length,
+    volume,
+    bid_volume: bidVolumes.reduce((a, b) => a + b, 0),
+    ask_volume: askVolumes.reduce((a, b) => a + b, 0),
+    open_price: prices[0],
+    high_price: Math.max(...prices),
+    low_price: Math.min(...prices),
+    close_price: prices[prices.length - 1],
+    profile_price: prices,
+    profile_no_aggressor_volume_64: prices.map(() => 0),
+    profile_bid_volume_64: bidVolumes,
+    profile_ask_volume_64: askVolumes,
+  };
+}
+
+function tickPrintFrame(closeSec: number, usec: number, price: number, size: number, id: string, seq: string) {
+  return {
+    user_msg: [id],
+    rq_handler_rp_code: ['0'],
+    rp_code: [],
+    symbol: 'ESH7',
+    exchange: 'CME',
+    type: 1,
+    sub_type: 1,
+    type_specifier: '1',
+    data_bar_seq_num: [seq],
+    num_trades: 1,
+    volume: size,
+    bid_volume: 0,
+    ask_volume: size,
+    open_price: price,
+    close_price: price,
+    high_price: price,
+    low_price: price,
+    data_bar_ssboe: [closeSec - 1, closeSec],
+    data_bar_usecs: [0, usec],
+  };
+}
+
+function terminalFrame(id: string) {
+  return { user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] };
+}
+
+test('loadVolumeProfile native-first combines completed minute profiles with tick remainder', async (t) => {
+  const base = 1_790_000_040; // minute-aligned
+  const fromSec = base;
+  const toSec = base + 90; // one complete minute + 31 seconds of the next minute
+  const server = new FakeRithmicServer({
+    volumeProfileFrames: (request, id) => {
+      assert.equal(request.start_index, fromSec);
+      assert.equal(request.finish_index, base + 120); // nativeEndSec (base+60) + 60 guard
+      return [
+        profileMinuteFrame(base + 60, [7000, 7000.25], [6, 3], [4, 2], id),
+        terminalFrame(id),
+      ];
+    },
+    tickReplayFrames: (request, id) => {
+      assert.equal(request.bar_type, 1);
+      assert.equal(request.bar_type_specifier, '1');
+      assert.equal(request.resume_bars, true);
+      assert.equal(request.start_index, base + 60);
+      assert.equal(request.finish_index, toSec);
+      return [
+        tickPrintFrame(base + 60, 500_000, 7000.5, 3, id, 's1'),
+        tickPrintFrame(base + 90, 0, 7000.25, 2, id, 's2'),
+        tickPrintFrame(base + 91, 0, 7999, 99, id, 'out-of-window'),
+        terminalFrame(id),
+      ];
+    },
+  });
+  await server.start();
+  t.after(async () => {
+    await server.close();
+  });
+  const provider = makeProvider(server);
+  t.after(async () => {
+    await provider.stop();
+  });
+  await provider.start();
+  const slice = await provider.loadVolumeProfile({
+    symbol: 'ESH7',
+    exchange: 'CME',
+    fromSec,
+    toSec,
+    mode: 'native-first',
+  });
+  assert.equal(slice.complete, true);
+  assert.equal(slice.source, 'rithmic-profile+ticks');
+  assert.deepEqual(slice.levels, [
+    { price: 7000, volume: 10 },
+    { price: 7000.25, volume: 7 },
+    { price: 7000.5, volume: 3 },
+  ]);
+  assert.deepEqual(slice.buckets, [
+    {
+      timeSec: base,
+      levels: [
+        { price: 7000, volume: 10 },
+        { price: 7000.25, volume: 5 },
+      ],
+    },
+    {
+      timeSec: base + 60,
+      levels: [
+        { price: 7000.25, volume: 2 },
+        { price: 7000.5, volume: 3 },
+      ],
+    },
+  ]);
+  assert.ok(server.received.some((m) => m.templateId === 208 && m.info.infraType === 3));
+  assert.ok(server.received.some((m) => m.templateId === 206 && m.info.infraType === 3));
+});
+
+test('loadVolumeProfile falls back to full 1-tick replay when native profile is denied', async (t) => {
+  const base = 1_790_000_040;
+  const fromSec = base;
+  const toSec = base + 90;
+  const server = new FakeRithmicServer({
+    volumeProfileFrames: (_request, id) => [
+      { user_msg: [id], rq_handler_rp_code: [], rp_code: ['13', 'permission denied'] },
+    ],
+    tickReplayFrames: (request, id) => {
+      assert.equal(request.start_index, fromSec);
+      assert.equal(request.finish_index, toSec);
+      return [
+        tickPrintFrame(base + 5, 0, 7001, 4, id, 's1'),
+        tickPrintFrame(base + 65, 250_000, 7001.25, 2, id, 's2'),
+        terminalFrame(id),
+      ];
+    },
+  });
+  await server.start();
+  t.after(async () => {
+    await server.close();
+  });
+  const provider = makeProvider(server);
+  t.after(async () => {
+    await provider.stop();
+  });
+  await provider.start();
+  const slice = await provider.loadVolumeProfile({
+    symbol: 'ESH7',
+    exchange: 'CME',
+    fromSec,
+    toSec,
+    mode: 'native-first',
+  });
+  assert.equal(slice.complete, true);
+  assert.equal(slice.source, 'rithmic-ticks');
+  assert.deepEqual(slice.levels, [
+    { price: 7001, volume: 4 },
+    { price: 7001.25, volume: 2 },
+  ]);
+  assert.deepEqual(slice.buckets, [
+    { timeSec: base, levels: [{ price: 7001, volume: 4 }] },
+    { timeSec: base + 60, levels: [{ price: 7001.25, volume: 2 }] },
+  ]);
+  assert.ok(server.received.some((m) => m.templateId === 206 && m.message?.start_index === fromSec));
+});
+
+test('truncated tick replay sends RequestResumeBars with request_key and continues on the original request', async (t) => {
+  const base = 1_790_000_040;
+  const fromSec = base;
+  const toSec = base + 5;
+  let originalId = '';
+  let resumed = false;
+  const server = new FakeRithmicServer({
+    tickReplayFrames: (_request, id) => {
+      originalId = id;
+      return [
+        tickPrintFrame(base + 1, 0, 7002, 3, id, 's1'),
+        { user_msg: [id], request_key: 'rk-77', rq_handler_rp_code: [], rp_code: [] },
+      ];
+    },
+    onResume: (key, _resumeId) => {
+      if (key !== 'rk-77' || resumed) return;
+      resumed = true;
+      server.pushHistory('ResponseTickBarReplay', {
+        ...tickPrintFrame(base + 2, 0, 7002.25, 5, originalId, 's2'),
+      });
+      server.pushHistory('ResponseTickBarReplay', { ...terminalFrame(originalId) });
+    },
+  });
+  await server.start();
+  t.after(async () => {
+    await server.close();
+  });
+  const provider = makeProvider(server);
+  t.after(async () => {
+    await provider.stop();
+  });
+  await provider.start();
+  const slice = await provider.loadVolumeProfile({
+    symbol: 'ESH7',
+    exchange: 'CME',
+    fromSec,
+    toSec,
+    mode: 'ticks-only',
+  });
+  assert.equal(resumed, true);
+  assert.equal(slice.source, 'rithmic-ticks');
+  assert.deepEqual(slice.levels, [
+    { price: 7002, volume: 3 },
+    { price: 7002.25, volume: 5 },
+  ]);
+  assert.deepEqual(slice.buckets, [
+    {
+      timeSec: base,
+      levels: [
+        { price: 7002, volume: 3 },
+        { price: 7002.25, volume: 5 },
+      ],
+    },
+  ]);
+  const resumeMsg = server.received.find((m) => m.templateId === 210);
+  assert.equal(resumeMsg?.message?.request_key, 'rk-77');
+});
+
 test('front-month mode resolves via template 113 before reference data and subscription', async (t) => {
   const minuteStart = Math.floor(Date.now() / 60_000) * 60;
   const server = new FakeRithmicServer({

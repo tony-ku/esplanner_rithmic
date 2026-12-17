@@ -16,6 +16,8 @@ export interface CreateAppOptions {
   config: AppConfig;
   logger?: Logger;
   provider?: MarketDataProvider;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface AppInstance {
@@ -78,11 +80,14 @@ export function createApp(options: CreateAppOptions): AppInstance {
     periodSec: config.barPeriodSec,
     maxBars: config.maxBars,
     topBookLevels: config.topBookLevels,
+    now: options.now,
   });
   const service = new MarketService(provider, state, {
     historyHours: config.historyHours,
     periodSec: config.barPeriodSec,
     logger,
+    now: options.now,
+    sleep: options.sleep,
   });
   const uiHub = new UiHub(state, service, {
     pushHz: config.uiPushHz,
@@ -115,6 +120,15 @@ export function createApp(options: CreateAppOptions): AppInstance {
     const depthRaw = typeof req.query.depth === 'string' ? Number(req.query.depth) : config.topBookLevels;
     const depth = Number.isFinite(depthRaw) ? Math.max(1, Math.min(500, Math.floor(depthRaw))) : config.topBookLevels;
     res.json({ book: state.getBookDepth(depth) ?? null, serverTime: Date.now() });
+  });
+
+  app.get('/api/value-area', (req, res) => {
+    const includeLevels = req.query.levels === '1' || req.query.levels === 'true';
+    res.json({
+      valueArea: state.getValueArea() ?? null,
+      ...(includeLevels ? { levels: state.getValueAreaLevels() } : {}),
+      serverTime: Date.now(),
+    });
   });
 
   app.get('/api/config', (_req, res) => {

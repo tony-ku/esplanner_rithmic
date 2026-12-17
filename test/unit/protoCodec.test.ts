@@ -15,8 +15,11 @@ import {
   buildLogoutPayload,
   buildMarketDataUpdatePayload,
   buildReferenceDataPayload,
+  buildResumeBarsPayload,
+  buildTickBarReplayPayload,
   buildTimeBarReplayPayload,
   buildTimeBarUpdatePayload,
+  buildVolumeProfileRequestPayload,
 } from '../../src/providers/rprotocol/messages.js';
 import {
   decodeBestBidOffer,
@@ -24,11 +27,18 @@ import {
   decodeLastTrade,
   decodeOrderBook,
   decodeReferenceData,
+  decodeTickBarReplay,
   decodeTimeBar,
+  decodeVolumeAtPrice,
+  decodeVolumeProfileMinuteBar,
   instrumentFromReference,
   rithmicTimeToMs,
 } from '../../src/providers/rprotocol/decoder.js';
-import { isReplayDataFrame, isReplayTerminalFrame } from '../../src/providers/rprotocol/history.js';
+import {
+  isReplayDataFrame,
+  isReplayTerminalFrame,
+  isReplayTruncationNotice,
+} from '../../src/providers/rprotocol/history.js';
 
 const TS = 1_790_000_000;
 
@@ -429,6 +439,128 @@ test('reference data and front-month decoding produce a normalized instrument', 
     exchange: 'CME',
   });
   assert.equal(decodeFrontMonthContract({ template_id: 114, symbol: 'ES', exchange: 'CME' }, 'ES', 'CME'), null);
+});
+
+test('volume profile / tick replay / resume request builders and decoders', () => {
+  const profileReq = buildVolumeProfileRequestPayload({ symbol: 'ESH7', exchange: 'CME', fromSec: 1000, toSec: 2000 });
+  assert.equal(profileReq.template_id, 208);
+  assert.equal(profileReq.bar_type_period, 1);
+  assert.equal(profileReq.resume_bars, true);
+  const decodedProfileReq = decodeFrame(encodeFrame('RequestVolumeProfileMinuteBars', { ...profileReq, user_msg: ['vp-1'] }));
+  assert.equal(decodedProfileReq.typeName, 'RequestVolumeProfileMinuteBars');
+
+  const tickReq = buildTickBarReplayPayload({ symbol: 'ESH7', exchange: 'CME', fromSec: 1000, toSec: 2000 });
+  assert.equal(tickReq.template_id, 206);
+  assert.equal(tickReq.bar_type, 1);
+  assert.equal(tickReq.bar_sub_type, 1);
+  assert.equal(tickReq.bar_type_specifier, '1');
+  assert.equal(tickReq.resume_bars, true);
+  assert.equal('user_max_count' in tickReq, false);
+  const decodedTickReq = decodeFrame(encodeFrame('RequestTickBarReplay', { ...tickReq, user_msg: ['tk-1'] }));
+  assert.equal(decodedTickReq.typeName, 'RequestTickBarReplay');
+
+  const resumeReq = buildResumeBarsPayload('rk-9');
+  assert.equal(resumeReq.template_id, 210);
+  assert.equal(resumeReq.request_key, 'rk-9');
+  assert.equal(decodeFrame(encodeFrame('RequestResumeBars', { ...resumeReq, user_msg: ['rs-1'] })).typeName, 'RequestResumeBars');
+
+  const tickFrame = decodeFrame(
+    encodeFrame('ResponseTickBarReplay', {
+      template_id: 207,
+      user_msg: ['tk-1'],
+      rq_handler_rp_code: ['0'],
+      rp_code: [],
+      symbol: 'ESH7',
+      exchange: 'CME',
+      type: 1,
+      sub_type: 1,
+      type_specifier: '1',
+      data_bar_seq_num: ['seq-1'],
+      num_trades: 1,
+      volume: 4,
+      bid_volume: 0,
+      ask_volume: 4,
+      open_price: 7112.5,
+      close_price: 7112.5,
+      high_price: 7112.5,
+      low_price: 7112.5,
+      data_bar_ssboe: [1_790_000_000, 1_790_000_001],
+      data_bar_usecs: [0, 411_000],
+    }),
+  );
+  assert.equal(tickFrame.typeName, 'ResponseTickBarReplay');
+  const print = decodeTickBarReplay(tickFrame.message as Record<string, any>);
+  assert.deepEqual(print, { price: 7112.5, size: 4, timeMs: 1_790_000_001_411, seq: 'seq-1' });
+  assert.equal(decodeTickBarReplay({ template_id: 207, rq_handler_rp_code: ['0'], rp_code: [] }), null);
+  assert.equal(isReplayTruncationNotice(tickFrame.message as Record<string, any>), false);
+
+  const profileFrame = decodeFrame(
+    encodeFrame('ResponseVolumeProfileMinuteBars', {
+      template_id: 209,
+      user_msg: ['vp-1'],
+      rq_handler_rp_code: ['0'],
+      rp_code: [],
+      symbol: 'ESH7',
+      exchange: 'CME',
+      period: '1',
+      marker: 1_700_000_100,
+      num_trades: 5,
+      volume: 100,
+      bid_volume: 35,
+      ask_volume: 65,
+      open_price: 7000,
+      high_price: 7001,
+      low_price: 7000,
+      close_price: 7000.5,
+      profile_price: [7000, 7000.25, 7001],
+      profile_no_aggressor_volume_64: [0, 0, 0],
+      profile_bid_volume_64: [10, 20, 5],
+      profile_ask_volume_64: [5, 40, 20],
+    }),
+  );
+  assert.equal(profileFrame.typeName, 'ResponseVolumeProfileMinuteBars');
+  const minute = decodeVolumeProfileMinuteBar(profileFrame.message as Record<string, any>, 60);
+  assert.equal(minute?.time, 1_700_000_040);
+  assert.equal(minute?.reportedVolume, 100);
+  assert.equal(minute?.profileVolume, 100);
+  assert.deepEqual(minute?.levels, [
+    { price: 7000, volume: 15 },
+    { price: 7000.25, volume: 60 },
+    { price: 7001, volume: 25 },
+  ]);
+  assert.equal(decodeVolumeProfileMinuteBar({ template_id: 209, rq_handler_rp_code: [], rp_code: ['0'] }), null);
+  assert.throws(
+    () =>
+      decodeVolumeProfileMinuteBar(
+        {
+          marker: 1_700_000_100,
+          profile_price: [7000, 7000.25],
+          profile_bid_volume_64: [10],
+        },
+        60,
+      ),
+    /does not match/,
+  );
+
+  // Truncation notice: request_key only, no data, no response code.
+  const notice = { template_id: 209, request_key: 'rk-9', rq_handler_rp_code: [], rp_code: [], user_msg: ['vp-1'] };
+  assert.equal(isReplayTruncationNotice(notice), true);
+  assert.equal(isReplayTerminalFrame(notice), false);
+  assert.equal(isReplayTruncationNotice({ ...notice, rp_code: ['0'] }), false);
+  assert.equal(isReplayTruncationNotice({ template_id: 209, request_key: 'rk-9', marker: 100 }), false);
+
+  const vap = decodeVolumeAtPrice(
+    {
+      trade_price: [7000, 7000.25],
+      volume_at_price_64: ['10', '20'],
+      ssboe: 1_700_000_000,
+      usecs: 0,
+    },
+    );
+  assert.deepEqual(vap.levels, [
+    { price: 7000, volume: 10 },
+    { price: 7000.25, volume: 20 },
+  ]);
 });
 
 test('decoded messages keep template IDs aligned with the official table', () => {

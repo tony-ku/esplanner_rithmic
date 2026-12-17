@@ -72,6 +72,8 @@ export const TYPE_BY_TEMPLATE: Readonly<Record<number, string>> = {
   101: 'ResponseMarketDataUpdate',
   113: 'RequestFrontMonthContract',
   114: 'ResponseFrontMonthContract',
+  119: 'RequestGetVolumeAtPrice',
+  120: 'ResponseGetVolumeAtPrice',
   150: 'LastTrade',
   151: 'BestBidOffer',
   156: 'OrderBook',
@@ -80,6 +82,12 @@ export const TYPE_BY_TEMPLATE: Readonly<Record<number, string>> = {
   201: 'ResponseTimeBarUpdate',
   202: 'RequestTimeBarReplay',
   203: 'ResponseTimeBarReplay',
+  206: 'RequestTickBarReplay',
+  207: 'ResponseTickBarReplay',
+  208: 'RequestVolumeProfileMinuteBars',
+  209: 'ResponseVolumeProfileMinuteBars',
+  210: 'RequestResumeBars',
+  211: 'ResponseResumeBars',
   250: 'TimeBar',
 };
 

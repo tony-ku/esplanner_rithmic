@@ -2,7 +2,7 @@
 
 A local, read-only real-time chart for Rithmic futures data. It streams **LastTrade**, **BestBidOffer**, and **aggregated OrderBook** updates, builds 1-minute candles from real trades, backfills history from the History Plant, and renders a single-page chart in the dark-purple visual style of the reference `rtl_export_minute` design.
 
-- **UI:** one simple chart page — header, compact live quote strip, TradingView Lightweight Charts candlestick + volume chart, crosshair OHLCV tooltip, CT session badge, and a last-bar strip.
+- **UI:** one simple chart page — header, compact live quote strip, TradingView Lightweight Charts candlestick + volume chart, crosshair OHLCV tooltip, CT session badge, last-bar strip, and dynamic RTH **VPOC/VAH/VAL** overlays (yellow VPOC line; VAH/VAL labels only).
 - **Data:** all market data comes from Rithmic. No markdown plans, level CSVs, or one-minute file polling.
 - **Transport:** provider adapter architecture:
   - `rprotocol` — direct **R | Protocol API 0.91.0.0** over WSS (implemented).
@@ -86,11 +86,13 @@ Use the probe before running the UI, especially to confirm the endpoint, system 
 npm run probe -- --systems
 npm run probe -- --gateways --system "Rithmic Test"
 npm run probe -- --markets --seconds 15
+npm run probe -- --profile
 ```
 
 - `--systems` sends template 16 and prints system names from 17 (no login). Requires `RITHMIC_WS_URL` and CA.
 - `--gateways` sends template 20/21 for `--system` or `RITHMIC_SYSTEM`.
 - `--markets` loads the current `.env`, logs into Ticker and History plants, subscribes `LAST_TRADE | BBO | ORDER_BOOK`, loads history, and prints sanitized event counts, first trades/quotes/book images, live TimeBars, and book state/`update_type` counts. Credentials are never printed.
+- `--profile` loads the current or frozen RTH volume profile using native minute profiles (templates 208/209) with automatic 1-tick replay fallback (templates 206/207, including `RequestResumeBars` truncation continuation) and prints source, completeness, total volume, VPOC, VAH and VAL. Live-probe only when you are authorized to open a direct Rithmic session.
 - **Endpoint vs system:** `wss://rituz00100.rithmic.com:443` is the Rithmic **Test** gateway and only lists `Rithmic Test`. Firm/production systems such as `Apex`, `Rithmic 01`, and `Rithmic Paper Trading` are served by production endpoints: for example Rithmic lists **Chicago Area** as `wss://rprotocol-mobile.rithmic.com:443`, with other regional gateways (`rprotocol-nyc`, `rprotocol-ie`, `rprotocol-de`, …) and the global `wss://rprotocol.rithmic.com:443`. R|Protocol login has no gateway field — the WebSocket endpoint selects the gateway. A mismatch returns Rithmic code `1067` (“System name received is invalid”).
 
 The probe is the quickest way to validate the live-capture assumptions listed in §10.
@@ -116,7 +118,7 @@ Key source files:
 
 - `src/providers/rprotocol/` — ProtoBuf loading (`proto.ts`), framing (`framing.ts`), request builders (`messages.ts`), plant connection/RPC/heartbeats/reconnect (`plantConnection.ts`), message decoders (`decoder.ts`), history replay (`history.ts`), provider orchestration (`rprotocolProvider.ts`), system/gateway discovery (`discovery.ts`).
 - `src/providers/plugin/` — bridge contract (`bridgeProtocol.ts`) and Node adapter (`pluginBridgeProvider.ts`).
-- `src/domain/` — `QuoteState`, `TradeState`, `BookEngine`, `BarEngine`, `MarketState`, price helpers.
+- `src/domain/` — `QuoteState`, `TradeState`, `BookEngine`, `BarEngine`, `MarketState`, `VolumeProfileEngine` (`valueArea.ts`), price helpers.
 - `src/market/` — `MarketService`, `UiHub`.
 - `src/app.ts`, `src/server.ts`, `src/config.ts` — HTTP/WS server and configuration.
 - `public/` — simple chart page, `chart-core.js` pure helpers, `app.js`, `style.css`, vendored Lightweight Charts.
@@ -141,11 +143,23 @@ Key source files:
 - Tick-level aggregation: exchange source time preferred when valid and within 5s of gateway time; late trades correct live buckets; official bars are immutable against later ticks.
 - Ticker drop: reset quote/book, re-login, re-subscribe, refetch missed bars from the last official close. History drop: live ticks continue; gap backfill runs when History returns.
 - History replay failure: chart remains live from ticks onward and status reports degraded with the Rithmic error text.
+- Volume profile: live RTH volume-at-price from non-snapshot `LastTrade` prints, seeded from Rithmic `RequestVolumeProfileMinuteBars` (208/209) for completed minutes plus current-minute `RequestTickBarReplay` (206/207), with full-session 1-tick replay fallback if native profiles are denied/empty/invalid. Tracks `profile+ticks`/`ticks`/`live` source, completeness, and coverage start. Supports replay truncation continuation via `RequestResumeBars` (210/211).
 
 ### Time and sessions
 
 - All timestamps are UTC epoch seconds/milliseconds. Chart labels/tooltips format in **America/Chicago (CT)** via `Intl.DateTimeFormat`, DST-safe.
 - The RTH/ON/Closed session badge is a **visual CT clock classification** (RTH 08:30–16:00, break 16:00–17:00, ON otherwise), not an exchange holiday/half-day calendar.
+
+### VPOC / VAH / VAL (RTH volume profile)
+
+- **Accumulation window:** **08:30–16:00 CT on weekdays**, tick-normalized to the instrument tick size. Only real `LastTrade` prints count; initial snapshot seeds never count; overnight/break prints are ignored.
+- **VPOC:** price with the highest accumulated volume. Ties go to the price nearest the profile's volume-weighted average price, then the lower price.
+- **VAH/VAL:** standard 70% value-area expansion from POC; each step compares the next two ticks above VA high vs the next two below VA low, adds the heavier side, and includes zero-volume ticks inside the traded range. Ties prefer the heavier adjacent single tick, then the upper side. This is the app's fixed, documented 70% method, not a claim to match every platform's proprietary value-area convention.
+- **Reset/freeze:** at **08:30:00 CT** the profile clears immediately (timer plus per-trade session check so a late timer cannot leak old volume). From 16:00 to the next weekday 08:30 it freezes and keeps showing the completed RTH profile; Friday's profile stays frozen through the weekend until Monday 08:30. Weekday clock only — no exchange holiday/half-day calendar in v1.
+- **Seeding/reconnect:** on startup the app seeds the relevant session from Rithmic profile history before flushing buffered live prints, with a one-second cutoff boundary so history and live volume do not double-count. On reconnect during RTH it rebuilds the session atomically while buffering live prints, then applies only prints after the new cutoff. If both native profile and tick fallback fail, it uses live prints only and marks the profile **partial** (`VPOC (partial)` / VAH/VAL `*` labels and tooltip).
+- **Developing VPOC:** a yellow `#ffd400` **step-function line** traces how the VPOC moved through the session. It starts from the first RTH bucket/trade, stays flat at each VPOC price and steps vertically when the VPOC changes, carrying the current level forward across later bars. History is seeded from chronological native-profile minutes / tick-replay buckets (`vpocHistory` transitions `{ timeMs, price }`); live VPOC changes append new steps. Intra-bar changes collapse to that bar's latest level on the 1-minute chart.
+- **Chart:** the developing step line ends at the latest bar/price and connects with a short yellow `#ffd400` horizontal extension to the right price scale, where the current VPOC axis label is shown (it does not span the full chart width). VAH and VAL are right-side pill labels only (no lines), positioned by price-to-coordinate with collision nudging and merging when VAH = VAL. All overlays disappear on reset and return with the first RTH trade; frozen sessions keep their developing line clipped to that RTH session's bars.
+- **API:** `valueArea` (including `vpocHistory`) is included in `/api/snapshot` and every `/ws` snapshot/state payload. `GET /api/value-area` returns `{ valueArea, serverTime }`; `?levels=1` also returns sorted `{price, volume}` profile levels.
 
 ---
 
@@ -156,6 +170,7 @@ Key source files:
 - Palette and chart styling follow the reference design: backgrounds `#120a1e`/`#150a24`/`#1a0f2a`/`#1d1030`, borders `#3a1f3a`/`#4a2352`, grid `#2a163f`, green `#7ee787`, pink `#ff6b8a`, amber `#f5a623`, lavender `#c9a0ff`.
 - Candles + volume histogram, dotted amber last-price line, crosshair OHLCV tooltip, session badge, top-right live/disconnected banner, last-bar strip.
 - Quote strip: Last + change (Rithmic `net_change`/`percent_change` preferred, else first chart bar open), Bid × size, Ask × size, Spread in price and ticks, cumulative volume and VWAP when Rithmic supplies them. Missing values show `—`.
+- Value-area overlays: yellow developing **VPOC** step line + current VPOC price line, plus **VAH/VAL** right-side labels only (no lines). Dynamic through 08:30–16:00 CT, frozen outside RTH, cleared at 08:30 CT. Labels expose session/window/phase/source details on hover (`title`).
 - Order book is **not** drawn as a ladder in v1; normalized top-N book state is streamed to the browser and available over REST for the next iteration.
 - Lightweight Charts is vendored locally at `public/vendor/` (license alongside); no CDN dependency.
 
@@ -164,6 +179,7 @@ Key source files:
 - `GET /api/health` — liveness, provider, state, status details, instrument, server time. No credentials.
 - `GET /api/snapshot` — full canonical snapshot: instrument, bars, lastTrade, quote, book, status, barPeriod, serverTime, seq.
 - `GET /api/book?depth=N` — current book snapshot (clamped 1..500) and state; `null` before subscription.
+- `GET /api/value-area` — current `valueArea` summary; add `?levels=1` for full sorted price→volume profile levels.
 - `GET /api/config` — public provider/symbol/period/push settings only.
 - `WS /ws` — server pushes:
   - `{ type: "snapshot", snapshot: MarketSnapshot }` on connect (and when resynchronizing a slow client)
@@ -204,16 +220,18 @@ npm run build
 
 Coverage highlights:
 
-- **Unit:** tick/price formatting; trade/quote presence/clear-bit merges; OrderBook state machine (snapshot/solo/batch/clear/no-book/transient-cross convergence/off-tick); BarEngine OHLCV/late trades/official override/retention; CT/DST formatting and session classification; quote view/status mapping; ProtoBuf builders/framing/template IDs/64-bit helpers; LastTrade/BBO/OrderBook/TimeBar/reference/front-month decoders; history pagination/dedupe/no-progress/page-cap; backoff/heartbeat timing; config validation.
-- **Integration:** fake Rithmic WSS server (Ticker + History plants) exercising login, reference data, subscribe bits 7, snapshots/deltas, OrderBook batches, history replay, live TimeBar, graceful unsubscribe/logout, auth failure without retries, ticker reconnect + resubscribe + gap backfill, history replay failure degradation, front-month resolution, system/gateway discovery; fake `R | API+` bridge exercising canonical events, history, bad-token non-retry, transient plugin-not-connected recovery, WebSocket drop/resubscribe/backfill; full app server test (REST + browser WS + official bar immutability + no credential leaks + local assets); UiHub coalescing/chunking/slow-client snapshot fallback.
+- **Unit:** tick/price formatting; trade/quote presence/clear-bit merges; OrderBook state machine (snapshot/solo/batch/clear/no-book/transient-cross convergence/off-tick); BarEngine OHLCV/late trades/official override/retention; CT/DST formatting and session classification; quote view/status mapping; volume profile engine (RTH 08:30–16:00 CT, DST/weekends, premarket freeze, weekend freeze, 08:30 timer/auto reset, POC tie-break, 70% VA expansion, zero-volume gaps, seed dedupe, local tick normalization, developing VPOC step history); VPOC/VA label layout/merge/collision and developing VPOC step-series bar alignment/carry-forward/session clipping; ProtoBuf builders/framing/template IDs/64-bit helpers; LastTrade/BBO/OrderBook/TimeBar/volume-profile-minute-bars/tick-replay/resume/reference/front-month decoders; truncation-notice detection; history pagination/dedupe/no-progress/page-cap; backoff/heartbeat timing; config validation.
+- **Integration:** fake Rithmic WSS server (Ticker + History plants) exercising login, reference data, subscribe bits 7, snapshots/deltas, OrderBook batches, history replay, live TimeBar, graceful unsubscribe/logout, auth failure without retries, ticker reconnect + resubscribe + gap backfill, history replay failure degradation, front-month resolution, system/gateway discovery, native volume profile (208/209) + tick remainder (206/207) merging, full tick fallback on profile denial, truncation continuation via `RequestResumeBars` (210/211); fake `R | API+` bridge exercising canonical events, history, bad-token non-retry, transient plugin-not-connected recovery, WebSocket drop/resubscribe/backfill; full app server tests (VPOC/VA seed + cutoff double-count protection + developing VPOC history steps + live VPOC updates + REST `/api/value-area` + WS `valueArea`, 08:30 CT boundary reset timer, REST + browser WS + official bar immutability + no credential leaks + local assets); UiHub coalescing/chunking/slow-client snapshot fallback.
 - **Not covered by automation:** actual Rithmic account connectivity. Follow §4 with your credentials in a safe session.
 
 ---
 
 ## 9. Known limitations (v1)
 
-- **Automated tests use fake servers.** A live probe was run against an Apex/CME `ESH7` session and verified Ticker + History login, 64-bit LastTrade/BBO streams, a 600-level OrderBook (`SNAPSHOT_IMAGE` 3 followed by `SOLO` 7 deltas), 1-minute history replay, and live TimeBar subscription. Run `npm.cmd run probe -- --markets --seconds 15` on your own session before relying on it.
+- **Automated tests use fake servers.** A live probe was run against an Apex/CME `ESH7` session and verified Ticker + History login, 64-bit LastTrade/BBO streams, a 600-level OrderBook (`SNAPSHOT_IMAGE` 3 followed by `SOLO` 7 deltas), 1-minute history replay, and live TimeBar subscription. The **volume-profile native endpoints (208/209) / tick fallback (206/207) have only been exercised against fake servers** so far; run `npm.cmd run probe -- --profile` on your own session before relying on live VPOC values. The provider validates native profile frames and automatically falls back to 1-tick replay when they are denied/empty/invalid.
 - **OrderBook live semantics (verified in a live capture):** `SNAPSHOT_IMAGE` is the initial full replacement; `SOLO` carries independent per-side deltas with size `0` deletes; transient crossing between opposite-side deltas is normal and allowed to converge. `BEGIN/MIDDLE/END` still commit at `END`; updates before a synced image are rejected as stale.
+- **Value-area method:** VPOC/VAH/VAL use the fixed 70% two-tick expansion documented above; other platforms may use different value-area tie/expansion rules. The session calendar is a weekday CT clock (no exchange holidays/half-days). Mid-session tick fallback can take a while and draws on the history allowance; native profile minutes are attempted first.
+- **Plugin Mode value area:** the Node plugin adapter has no historical profile endpoint in `bridge-protocol v1` yet, so Plugin Mode accumulates VPOC/VA live from connect only (marked partial); the C# bridge remains unimplemented.
 - **Plugin Mode C# bridge is gated** on obtaining the official R | API+ SDK; do not use the older DLL bundled with NinjaTrader. See `bridge/README.md`.
 - **One-minute timeframe in the UI.** The server/bar engine is parameterized for other periods (`BAR_PERIOD` divisor/multiple of 60) but v1 UI has no timeframe/timezone selector.
 - **Standard decimal tick products only.** Exotic tick-size/price-display formats are flagged unsupported rather than rendered with wrong precision.

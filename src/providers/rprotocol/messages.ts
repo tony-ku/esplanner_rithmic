@@ -13,6 +13,9 @@ export const TEMPLATE_ID = {
   FRONT_MONTH: 113,
   TIME_BAR_UPDATE: 200,
   TIME_BAR_REPLAY: 202,
+  TICK_BAR_REPLAY: 206,
+  VOLUME_PROFILE_MINUTE_BARS: 208,
+  RESUME_BARS: 210,
 } as const;
 
 export const INFRA_TYPE = {
@@ -152,5 +155,57 @@ export function buildTimeBarUpdatePayload(input: {
     request: input.request,
     bar_type: barType,
     bar_type_period: count,
+  };
+}
+
+export function buildVolumeProfileRequestPayload(input: {
+  symbol: string;
+  exchange: string;
+  fromSec: number;
+  toSec: number;
+  userMaxCount?: number;
+  resumeBars?: boolean;
+}): ProtoObject {
+  return {
+    template_id: TEMPLATE_ID.VOLUME_PROFILE_MINUTE_BARS,
+    symbol: input.symbol,
+    exchange: input.exchange,
+    bar_type_period: 1,
+    start_index: input.fromSec,
+    finish_index: input.toSec,
+    user_max_count: input.userMaxCount ?? 10000,
+    resume_bars: input.resumeBars ?? true,
+  };
+}
+
+export function buildTickBarReplayPayload(input: {
+  symbol: string;
+  exchange: string;
+  fromSec: number;
+  toSec: number;
+  userMaxCount?: number;
+  resumeBars?: boolean;
+}): ProtoObject {
+  const payload: ProtoObject = {
+    template_id: TEMPLATE_ID.TICK_BAR_REPLAY,
+    symbol: input.symbol,
+    exchange: input.exchange,
+    bar_type: 1, // TICK_BAR
+    bar_sub_type: 1, // REGULAR
+    bar_type_specifier: '1', // 1 trade per bar
+    start_index: input.fromSec,
+    finish_index: input.toSec,
+    direction: 1, // FIRST
+    time_order: 1, // FORWARDS
+    resume_bars: input.resumeBars ?? true,
+  };
+  if (input.userMaxCount !== undefined) payload.user_max_count = input.userMaxCount;
+  return payload;
+}
+
+export function buildResumeBarsPayload(requestKey: string): ProtoObject {
+  return {
+    template_id: TEMPLATE_ID.RESUME_BARS,
+    request_key: requestKey,
   };
 }
