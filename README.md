@@ -41,7 +41,10 @@ Consequences:
 - Node.js **20 or newer** (developed/tested on Node 24).
 - Windows 10/11, macOS, or Linux for direct R | Protocol.
 - Rithmic credentials with R | Protocol access, a system name, and an endpoint (`wss://...`) from your Rithmic dev kit/account.
-- The bundled TLS trust file at `certs/rithmic_ssl_cert_auth_params` (copied from the RProtocolAPI package). TLS verification is never disabled.
+- **Rithmic SDK files (not included in this repo):**
+  - Official R | Protocol API 0.91.0.0 `.proto` files copied into `proto/rithmic/` (see [`proto/rithmic/README.md`](proto/rithmic/README.md)).
+  - The TLS trust file `rithmic_ssl_cert_auth_params` copied into `certs/` (see [`certs/README.md`](certs/README.md)).
+  - Both paths are gitignored and must be obtained from your own Rithmic package. TLS verification is never disabled.
 
 ---
 
@@ -49,6 +52,8 @@ Consequences:
 
 ```powershell
 cd C:\path\to\esplanner_rithmic
+# First copy your local Rithmic SDK .proto files into proto/rithmic/
+# and rithmic_ssl_cert_auth_params into certs/ (see Requirements above).
 npm install
 Copy-Item .env.example .env
 # Edit .env: RITHMIC_WS_URL, RITHMIC_SYSTEM, RITHMIC_USER, RITHMIC_PASSWORD,
@@ -71,7 +76,7 @@ On startup the server binds loopback first, then connects the Ticker and History
 |---|---|---|
 | `DATA_PROVIDER` | `rprotocol` or `plugin` | `rprotocol` |
 | `RITHMIC_WS_URL` | Rithmic WebSocket endpoint. Use `wss://rprotocol.rithmic.com:443` for firm/production systems (Apex, Rithmic 01, paper, etc.). `wss://rituz00100.rithmic.com:443` is **test-only** and only serves `Rithmic Test` (other systems get error 1067). | `wss://rprotocol.rithmic.com:443` |
-| `RITHMIC_CA_FILE` | TLS trust file (defaults to bundled cert) | `certs/rithmic_ssl_cert_auth_params` |
+| `RITHMIC_CA_FILE` | TLS trust file from your Rithmic SDK (not bundled; see `certs/README.md`) | `certs/rithmic_ssl_cert_auth_params` |
 | `RITHMIC_SYSTEM` | System name from your broker/firm or `probe --systems` | `Apex`, `Rithmic 01`, `Rithmic Paper Trading`, … |
 | `RITHMIC_USER` / `RITHMIC_PASSWORD` | Server-only Rithmic credentials. If the password contains `#`, `$`, spaces, or quotes, wrap it in **single quotes** (`RITHMIC_PASSWORD='pa#ss$word'`); an unquoted `#` is treated by dotenv as a comment and truncates the password. | never sent to browser |
 | `RITHMIC_SYMBOL_MODE` | `explicit` (recommended) or `front-month` | `explicit` |
@@ -126,8 +131,8 @@ Key source files:
 - `src/market/` — `MarketService`, `UiHub`.
 - `src/app.ts`, `src/server.ts`, `src/config.ts` — HTTP/WS server and configuration.
 - `public/` — simple chart page, `chart-core.js` pure helpers, `app.js`, `style.css`, vendored Lightweight Charts.
-- `proto/rithmic/` — required official 0.91.0.0 `.proto` files + `base.proto` from official samples; `NOTICE_Release.Notes.txt`.
-- `certs/` — Rithmic TLS trust file.
+- `proto/rithmic/` - local-only directory for the official 0.91.0.0 `.proto` files + `base.proto` from your Rithmic SDK (gitignored; only `README.md` tracked).
+- `certs/` - local-only directory for the Rithmic TLS trust file `rithmic_ssl_cert_auth_params` (gitignored; only `README.md` tracked).
 - `scripts/probe.ts` — discovery/live probe.
 - `bridge/` — Plugin Mode bridge contract, requirements and implementation checklist (C# bridge gated on R | API+ SDK).
 - `test/` — unit and integration suites with a fake Rithmic server and fake bridge.
@@ -257,5 +262,5 @@ Coverage highlights:
 - `.env` is gitignored; credentials are read server-side only, never returned by APIs/WS/logs. Test fixtures use fake credentials.
 - TLS verification is always enabled with the Rithmic CA file; the sample's `rejectUnauthorized: false` is not used.
 - HTTP/WS bind `127.0.0.1` by default and have no authentication; do not expose the app to untrusted networks.
-- Rithmic `.proto` files and certificate are proprietary and included only for local operation with the supplied kit. Do not redistribute them or Rithmic market data. Lightweight Charts is Apache-2.0 with its license in `public/vendor/LIGHTWEIGHT_CHARTS_LICENSE`.
+- Rithmic `.proto` files and certificate are proprietary, not included in this repository, and gitignored under `proto/rithmic/` and `certs/`. Supply your own copies from your Rithmic SDK kit; do not commit or redistribute them or Rithmic market data. Lightweight Charts is Apache-2.0 with its license in `public/vendor/LIGHTWEIGHT_CHARTS_LICENSE`.
 - Project code is MIT-licensed; see [`LICENSE`](LICENSE).

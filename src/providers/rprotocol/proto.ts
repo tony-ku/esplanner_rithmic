@@ -10,12 +10,21 @@ let root: protobuf.Root | undefined;
 export function getProtoRoot(): protobuf.Root {
   if (root) return root;
   const protoDir = path.join(findProjectRoot(), 'proto', 'rithmic');
+  if (!fs.existsSync(protoDir)) {
+    throw new Error(
+      `Rithmic proto directory not found: ${protoDir}. Copy the official R|Protocol SDK .proto files into proto/rithmic/ (local-only, gitignored); see proto/rithmic/README.md.`,
+    );
+  }
   const files = fs
     .readdirSync(protoDir)
     .filter((name) => name.endsWith('.proto'))
     .sort()
     .map((name) => path.join(protoDir, name));
-  if (files.length === 0) throw new Error(`No .proto files found in ${protoDir}`);
+  if (files.length === 0) {
+    throw new Error(
+      `No .proto files found in ${protoDir}. Copy the official R|Protocol SDK .proto files into proto/rithmic/ (local-only, gitignored); see proto/rithmic/README.md.`,
+    );
+  }
   const loaded = new protobuf.Root();
   loaded.loadSync(files, { keepCase: true });
   loaded.resolveAll();

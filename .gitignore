@@ -11,3 +11,9 @@ coverage/
 Thumbs.db
 bridge/bin/
 bridge/obj/
+
+# Local Rithmic SDK files (not redistributed; see README)
+proto/rithmic/*
+!proto/rithmic/README.md
+certs/*
+!certs/README.md

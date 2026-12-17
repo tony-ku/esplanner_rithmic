@@ -26,7 +26,7 @@ Always run `npm run build` and the relevant tests after code changes.
 - `src/providers/` — provider interface (`provider.ts`), reconnect logic, `rprotocol/` (proto loading, framing, requests, decoders, plant connections, history, discovery) and `plugin/` (bridge protocol constants + Node adapter).
 - `src/app.ts`, `src/server.ts`, `src/config.ts`, `src/logging.ts`, `src/paths.ts` — app wiring, HTTP/WS server, env config.
 - `public/` — dependency-free browser UI (`app.js`, `chart-core.js`, `index.html`, `style.css`) and vendored Lightweight Charts (`public/vendor/`, Apache-2.0).
-- `proto/rithmic/`, `certs/` — official Rithmic proto files and TLS trust file. Proprietary; do not redistribute or modify unless required.
+- `proto/rithmic/`, `certs/` — local-only Rithmic SDK `.proto` files and TLS trust file. Not committed/gitignored; users supply their own copies (see the READMEs there). Proprietary; never commit or redistribute them.
 - `scripts/probe.ts` — discovery/live probe CLI.
 - `test/unit/`, `test/integration/`, `test/helpers/` — `node:test` suites and fake Rithmic server / fake bridge.
 - `bridge/` — Plugin Mode bridge contract and C# implementation checklist (C# bridge is not implemented here).
@@ -43,7 +43,8 @@ Always run `npm run build` and the relevant tests after code changes.
 
 - **Read-only market data only.** Never add order-entry, account, or PnL plant connections/code.
 - **Secrets stay server-side.** Never log, return via API/WS, or commit credentials/tokens. `.env` is gitignored; update `.env.example` for new config keys, never `.env`.
-- **TLS verification is always enabled** with `certs/rithmic_ssl_cert_auth_params`; never disable certificate verification.
+- **TLS verification is always enabled** with `certs/rithmic_ssl_cert_auth_params` (user-supplied local SDK file); never disable certificate verification.
+- **Never commit or redistribute Rithmic SDK files.** `proto/rithmic/*` and `certs/*` are gitignored local-only inputs; do not add them to git history.
 - **Loopback binding by default** (`127.0.0.1`); the app has no authentication.
 - Preserve protocol fidelity described in `README.md` (one WS binary message = one protobuf frame with no length prefix; `user_msg` request correlation; heartbeat/reject/forced-logout handling; auth failure/forced logout do not auto-retry; bar `time` = open time; official bars immutable against later ticks; transient book crosses converge rather than becoming stale).
 - Do not commit generated `dist/` output or `node_modules/`.
