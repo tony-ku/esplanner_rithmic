@@ -289,6 +289,14 @@ body.ws-down #chart { opacity: 0.72; }
   color: var(--text-body);
   pointer-events: none;
 }
+.profile-canvas {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
 .va-labels {
   position: absolute;
   inset: 0;
@@ -315,6 +323,20 @@ body.ws-down #chart { opacity: 0.72; }
 .va-label.va-vah { border-color: rgba(255, 212, 0, 0.5); }
 .va-label.va-val { border-color: rgba(255, 212, 0, 0.32); color: #f4d889; }
 .va-label.va-both { border-color: rgba(255, 212, 0, 0.5); }
+.va-label.va-prev-vpoc,
+.va-label.va-prev-vah,
+.va-label.va-prev-val,
+.va-label.va-prev-both {
+  background: rgba(18, 14, 38, 0.88);
+  border-style: dashed;
+  border-color: rgba(122, 162, 255, 0.52);
+  color: #b9c9ff;
+  font-weight: 500;
+}
+.va-label.va-prev-vpoc {
+  border-color: rgba(255, 212, 0, 0.45);
+  color: #e5d28a;
+}
 
 .vpoc-ext {
   position: absolute;

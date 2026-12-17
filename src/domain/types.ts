@@ -77,13 +77,15 @@ export type BarStatus = 'live' | 'official';
 export type BarSource = 'ticks' | 'rithmic-history' | 'rithmic-live';
 
 export type ValueAreaSource = 'rithmic-profile' | 'rithmic-ticks' | 'rithmic-profile+ticks' | 'live';
-export type ValueAreaPhase = 'empty' | 'accumulating' | 'frozen';
+export type ProfileSessionKind = 'rth' | 'evening';
+export type ValueAreaPhase = 'empty' | 'accumulating' | 'between';
 
 export interface ValueAreaSnapshot {
   vpoc: number | null;
   vah: number | null;
   val: number | null;
   totalVolume: number;
+  sessionKind?: ProfileSessionKind;
   sessionDate?: string;
   sessionStartMs?: number;
   sessionEndMs?: number;
@@ -94,6 +96,43 @@ export interface ValueAreaSnapshot {
   updatedAt: number;
   /** Developing VPOC step transitions in time order (only when the level changes). */
   vpocHistory: ValueAreaVpocStep[];
+}
+
+/** Final levels of the most recently completed session, retained as chart references. */
+export interface PreviousValueAreaSnapshot {
+  vpoc: number | null;
+  vah: number | null;
+  val: number | null;
+  totalVolume: number;
+  sessionKind: ProfileSessionKind;
+  sessionDate: string;
+  sessionStartMs: number;
+  sessionEndMs: number;
+  complete: boolean;
+  source: ValueAreaSource;
+  updatedAt: number;
+}
+
+/** Per-session profile data for drawing a histogram and developing VPOC line for each session on the chart. */
+export interface ValueAreaSessionProfile {
+  sessionKey: string;
+  sessionKind: ProfileSessionKind;
+  sessionDate: string;
+  sessionStartMs: number;
+  sessionEndMs: number;
+  /** True for the currently active/accumulating session. */
+  active: boolean;
+  /** True for the most recently completed session (prior-session reference). */
+  previous: boolean;
+  vpoc: number | null;
+  vah: number | null;
+  val: number | null;
+  totalVolume: number;
+  complete: boolean;
+  source: ValueAreaSource;
+  updatedAt: number;
+  vpocHistory: ValueAreaVpocStep[];
+  levels: ValueAreaLevel[];
 }
 
 export interface ValueAreaVpocStep {
@@ -177,6 +216,11 @@ export interface PublicState {
   quote?: Quote;
   book?: BookSnapshot;
   valueArea?: ValueAreaSnapshot;
+  /** Sorted current-session volume-at-price levels for the profile histogram. */
+  valueAreaLevels?: ValueAreaLevel[];
+  previousValueArea?: PreviousValueAreaSnapshot;
+  /** All loaded session profiles (older, previous, and active) for per-session chart overlays. */
+  sessionProfiles?: ValueAreaSessionProfile[];
   status: ProviderStatus;
   barPeriod: number;
   serverTime: number;

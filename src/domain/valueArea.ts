@@ -1,7 +1,10 @@
 import { decimalsForTickSize, priceToTicks, ticksToPrice } from './price.js';
 import type {
+  PreviousValueAreaSnapshot,
+  ProfileSessionKind,
   ValueAreaBucket,
   ValueAreaLevel,
+  ValueAreaSessionProfile,
   ValueAreaSnapshot,
   ValueAreaSource,
   ValueAreaVpocStep,
@@ -12,7 +15,15 @@ export const RTH_START_HOUR = 8;
 export const RTH_START_MINUTE = 30;
 export const RTH_END_HOUR = 16;
 export const RTH_END_MINUTE = 0;
+export const EVENING_START_HOUR = 17;
+export const EVENING_START_MINUTE = 0;
+export const EVENING_END_HOUR = 8;
+export const EVENING_END_MINUTE = 30;
 export const DEFAULT_VALUE_AREA_PERCENT = 0.7;
+
+const RTH_START_MINUTES = RTH_START_HOUR * 60 + RTH_START_MINUTE;
+const RTH_END_MINUTES = RTH_END_HOUR * 60 + RTH_END_MINUTE;
+const EVENING_START_MINUTES = EVENING_START_HOUR * 60 + EVENING_START_MINUTE;
 
 const ctPartsFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: VALUE_AREA_TIME_ZONE,
@@ -32,6 +43,12 @@ interface CtDateParts {
   hour: number;
   minute: number;
   second: number;
+}
+
+interface CalendarDate {
+  year: number;
+  month: number;
+  day: number;
 }
 
 function ctParts(epochMs: number): CtDateParts {
@@ -59,17 +76,20 @@ function dateKey(year: number, month: number, day: number): string {
   return `${year}-${pad2(month)}-${pad2(day)}`;
 }
 
-function addCalendarDays(year: number, month: number, day: number, delta: number): { year: number; month: number; day: number } {
-  const date = new Date(Date.UTC(year, month - 1, day + delta));
-  return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
+function addCalendarDays(date: CalendarDate, delta: number): CalendarDate {
+  const shifted = new Date(Date.UTC(date.year, date.month - 1, date.day + delta));
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+  };
 }
 
-function isWeekday(year: number, month: number, day: number): boolean {
-  const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
-  return weekday >= 1 && weekday <= 5;
+function weekdayOf(date: CalendarDate): number {
+  return new Date(Date.UTC(date.year, date.month - 1, date.day)).getUTCDay();
 }
 
-/** Convert a CT wall-clock date/time to UTC epoch milliseconds (DST-safe, no transition at 08:30/16:00). */
+/** Convert a CT wall-clock date/time to UTC epoch milliseconds (DST-safe). */
 export function ctWallTimeToEpochMs(
   year: number,
   month: number,
@@ -90,68 +110,205 @@ export function ctWallTimeToEpochMs(
   return guess;
 }
 
-export interface RthSessionInfo {
+export interface SessionWindow {
+  kind: ProfileSessionKind;
+  /** CT calendar date on which the session starts. */
   sessionDate: string;
+  sessionKey: string;
   sessionStartMs: number;
   sessionEndMs: number;
-  phase: 'accumulating' | 'frozen';
-  /** Next weekday 08:30 CT reset strictly after the reference time. */
-  nextResetMs: number;
 }
 
-/**
- * Resolve the RTH (08:30-16:00 CT, weekdays) session relevant to `nowMs`.
- * Before 08:30 or after 16:00/weekend it returns the latest completed weekday
- * RTH session in `frozen` phase. Monday 08:30 replaces Friday's frozen session.
- */
-export function getRthSession(nowMs: number): RthSessionInfo {
-  const local = ctParts(nowMs);
+export interface MarketSessionContext {
+  /** The currently accumulating RTH/evening session, or null during breaks/weekends. */
+  active: SessionWindow | null;
+  /** The most recently completed session before the active session (or before now). */
+  previous: SessionWindow | null;
+  /** Next session boundary: active end when accumulating, otherwise next session start. */
+  nextBoundaryMs: number;
+}
 
-  let chosen: { year: number; month: number; day: number; startMs: number; endMs: number } | undefined;
-  for (let offset = 0; offset <= 7; offset += 1) {
-    const date = addCalendarDays(local.year, local.month, local.day, -offset);
-    if (!isWeekday(date.year, date.month, date.day)) continue;
-    const startMs = ctWallTimeToEpochMs(date.year, date.month, date.day, RTH_START_HOUR, RTH_START_MINUTE);
-    if (startMs <= nowMs) {
-      const endMs = ctWallTimeToEpochMs(date.year, date.month, date.day, RTH_END_HOUR, RTH_END_MINUTE);
-      chosen = { ...date, startMs, endMs };
-      break;
-    }
-  }
-  if (!chosen) {
-    // Should be unreachable, but keep the function total.
-    const startMs = ctWallTimeToEpochMs(local.year, local.month, local.day, RTH_START_HOUR, RTH_START_MINUTE);
-    const endMs = ctWallTimeToEpochMs(local.year, local.month, local.day, RTH_END_HOUR, RTH_END_MINUTE);
-    chosen = { year: local.year, month: local.month, day: local.day, startMs, endMs };
-  }
-
-  let nextResetMs: number | undefined;
-  for (let offset = 0; offset <= 8; offset += 1) {
-    const date = addCalendarDays(local.year, local.month, local.day, offset);
-    if (!isWeekday(date.year, date.month, date.day)) continue;
-    const candidate = ctWallTimeToEpochMs(date.year, date.month, date.day, RTH_START_HOUR, RTH_START_MINUTE);
-    if (candidate > nowMs) {
-      nextResetMs = candidate;
-      break;
-    }
-  }
-  if (nextResetMs === undefined) {
-    nextResetMs = chosen.startMs + 8 * 24 * 60 * 60 * 1000;
-  }
-
+function makeRthWindow(date: CalendarDate): SessionWindow {
+  const sessionDate = dateKey(date.year, date.month, date.day);
+  const sessionStartMs = ctWallTimeToEpochMs(date.year, date.month, date.day, RTH_START_HOUR, RTH_START_MINUTE);
+  const sessionEndMs = ctWallTimeToEpochMs(date.year, date.month, date.day, RTH_END_HOUR, RTH_END_MINUTE);
   return {
-    sessionDate: dateKey(chosen.year, chosen.month, chosen.day),
-    sessionStartMs: chosen.startMs,
-    sessionEndMs: chosen.endMs,
-    phase: nowMs < chosen.endMs ? 'accumulating' : 'frozen',
-    nextResetMs,
+    kind: 'rth',
+    sessionDate,
+    sessionKey: `rth:${sessionDate}`,
+    sessionStartMs,
+    sessionEndMs,
   };
 }
 
-/** Next boundary for the profile state machine: 16:00 freeze while accumulating, else next 08:30 reset. */
-export function getNextRthBoundary(nowMs: number): number {
-  const session = getRthSession(nowMs);
-  return session.phase === 'accumulating' ? session.sessionEndMs : session.nextResetMs;
+/** Evening session starts at 17:00 CT on `date` (Sun-Thu) and ends 08:30 CT next day. */
+function makeEveningWindow(date: CalendarDate): SessionWindow {
+  const sessionDate = dateKey(date.year, date.month, date.day);
+  const endDate = addCalendarDays(date, 1);
+  const sessionStartMs = ctWallTimeToEpochMs(
+    date.year,
+    date.month,
+    date.day,
+    EVENING_START_HOUR,
+    EVENING_START_MINUTE,
+  );
+  const sessionEndMs = ctWallTimeToEpochMs(
+    endDate.year,
+    endDate.month,
+    endDate.day,
+    EVENING_END_HOUR,
+    EVENING_END_MINUTE,
+  );
+  return {
+    kind: 'evening',
+    sessionDate,
+    sessionKey: `evening:${sessionDate}`,
+    sessionStartMs,
+    sessionEndMs,
+  };
+}
+
+function previousRthForEveningStart(eveningStart: CalendarDate): SessionWindow {
+  // Sunday evening follows Friday's RTH; Mon-Thu evenings follow that day's RTH.
+  const wd = weekdayOf(eveningStart);
+  const rthDate = wd === 0 ? addCalendarDays(eveningStart, -2) : eveningStart;
+  return makeRthWindow(rthDate);
+}
+
+function cloneSession(session: SessionWindow): SessionWindow {
+  return { ...session };
+}
+
+function cloneContext(context: MarketSessionContext): MarketSessionContext {
+  return {
+    active: context.active ? cloneSession(context.active) : null,
+    previous: context.previous ? cloneSession(context.previous) : null,
+    nextBoundaryMs: context.nextBoundaryMs,
+  };
+}
+
+let contextCacheMinute = Number.NaN;
+let contextCache: MarketSessionContext | null = null;
+
+function computeMarketSessionContext(nowMs: number): MarketSessionContext {
+  const local = ctParts(nowMs);
+  const minutes = local.hour * 60 + local.minute;
+  const today: CalendarDate = { year: local.year, month: local.month, day: local.day };
+  const wd = weekdayOf(today);
+  const isWeekday = wd >= 1 && wd <= 5;
+
+  // RTH: Mon-Fri 08:30-16:00 CT.
+  if (isWeekday && minutes >= RTH_START_MINUTES && minutes < RTH_END_MINUTES) {
+    const active = makeRthWindow(today);
+    return {
+      active,
+      previous: makeEveningWindow(addCalendarDays(today, -1)),
+      nextBoundaryMs: active.sessionEndMs,
+    };
+  }
+
+  // Evening: Sun-Thu 17:00 CT -> next weekday 08:30 CT.
+  if (isWeekday && minutes < RTH_START_MINUTES) {
+    // Early Mon-Fri belongs to the evening session that started the prior day.
+    const startDay = addCalendarDays(today, -1);
+    const active = makeEveningWindow(startDay);
+    return {
+      active,
+      previous: previousRthForEveningStart(startDay),
+      nextBoundaryMs: active.sessionEndMs,
+    };
+  }
+  if ((wd === 0 || (wd >= 1 && wd <= 4)) && minutes >= EVENING_START_MINUTES) {
+    const active = makeEveningWindow(today);
+    return {
+      active,
+      previous: previousRthForEveningStart(today),
+      nextBoundaryMs: active.sessionEndMs,
+    };
+  }
+
+  // Between sessions / weekend closed.
+  if (isWeekday) {
+    // Mon-Thu 16:00-17:00 or Friday after 16:00.
+    const previous = makeRthWindow(today);
+    if (wd <= 4) {
+      return {
+        active: null,
+        previous,
+        nextBoundaryMs: makeEveningWindow(today).sessionStartMs,
+      };
+    }
+    const sunday = addCalendarDays(today, 2);
+    return {
+      active: null,
+      previous,
+      nextBoundaryMs: makeEveningWindow(sunday).sessionStartMs,
+    };
+  }
+  if (wd === 6) {
+    // Saturday -> Friday RTH completed, next session Sunday 17:00.
+    const sunday = addCalendarDays(today, 1);
+    return {
+      active: null,
+      previous: makeRthWindow(addCalendarDays(today, -1)),
+      nextBoundaryMs: makeEveningWindow(sunday).sessionStartMs,
+    };
+  }
+  // Sunday before 17:00 -> Friday RTH completed, next session today 17:00.
+  return {
+    active: null,
+    previous: makeRthWindow(addCalendarDays(today, -2)),
+    nextBoundaryMs: makeEveningWindow(today).sessionStartMs,
+  };
+}
+
+/**
+ * Resolve the current RTH/evening session context in CT.
+ * RTH runs weekdays 08:30-16:00; evening runs Sun-Thu 17:00 -> next weekday 08:30.
+ * 16:00-17:00 and Friday afternoon -> Sunday 17:00 are between-session breaks.
+ */
+export function getMarketSessionContext(nowMs: number): MarketSessionContext {
+  const minuteKey = Math.floor(nowMs / 60_000);
+  if (contextCache && contextCacheMinute === minuteKey) {
+    return cloneContext(contextCache);
+  }
+  const computed = computeMarketSessionContext(nowMs);
+  contextCacheMinute = minuteKey;
+  contextCache = computed;
+  return cloneContext(computed);
+}
+
+/** Chronological session windows (RTH and evening) intersecting [fromMs, toMs]. */
+export function listProfileSessionsBetween(fromMs: number, toMs: number): SessionWindow[] {
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) return [];
+  const startLocal = ctParts(fromMs);
+  const endLocal = ctParts(toMs);
+  const startDate = addCalendarDays({ year: startLocal.year, month: startLocal.month, day: startLocal.day }, -2);
+  const endDate = addCalendarDays({ year: endLocal.year, month: endLocal.month, day: endLocal.day }, 2);
+  const startUtc = Date.UTC(startDate.year, startDate.month - 1, startDate.day);
+  const endUtc = Date.UTC(endDate.year, endDate.month - 1, endDate.day);
+  const sessions: SessionWindow[] = [];
+  const seen = new Set<string>();
+  for (let dayMs = startUtc; dayMs <= endUtc; dayMs += 86_400_000) {
+    const date = new Date(dayMs);
+    const dateValue: CalendarDate = {
+      year: date.getUTCFullYear(),
+      month: date.getUTCMonth() + 1,
+      day: date.getUTCDate(),
+    };
+    const wd = weekdayOf(dateValue);
+    const candidates: SessionWindow[] = [];
+    if (wd >= 1 && wd <= 5) candidates.push(makeRthWindow(dateValue));
+    if (wd === 0 || (wd >= 1 && wd <= 4)) candidates.push(makeEveningWindow(dateValue));
+    for (const session of candidates) {
+      if (seen.has(session.sessionKey)) continue;
+      if (session.sessionStartMs < toMs && session.sessionEndMs > fromMs) {
+        seen.add(session.sessionKey);
+        sessions.push(session);
+      }
+    }
+  }
+  return sessions.sort((a, b) => a.sessionStartMs - b.sessionStartMs);
 }
 
 export interface CalculatedValueArea {
@@ -283,6 +440,91 @@ export function calculateValueArea(
   };
 }
 
+function normalizeLevelsMap(
+  levels: ValueAreaLevel[],
+  tickSize: number,
+): { map: Map<number, number>; totalVolume: number } {
+  const map = new Map<number, number>();
+  let totalVolume = 0;
+  for (const level of levels) {
+    if (!Number.isFinite(level.price) || level.price <= 0) continue;
+    if (!Number.isFinite(level.volume) || level.volume <= 0) continue;
+    const key = priceToTicks(level.price, tickSize);
+    map.set(key, (map.get(key) ?? 0) + level.volume);
+    totalVolume += level.volume;
+  }
+  return { map, totalVolume };
+}
+
+function mapToValueAreaLevels(
+  map: Map<number, number>,
+  tickSize: number,
+  precision: number,
+): ValueAreaLevel[] {
+  return [...map.keys()]
+    .sort((a, b) => a - b)
+    .map((tick) => ({
+      price: ticksToPrice(tick, tickSize, precision),
+      volume: map.get(tick) as number,
+    }));
+}
+
+function buildVpocHistoryForSession(
+  finalLevels: Map<number, number>,
+  buckets: ValueAreaBucket[] | undefined,
+  session: SessionWindow,
+  tickSize: number,
+  precision: number,
+  fallbackTimeMs: number,
+): ValueAreaVpocStep[] {
+  const history: ValueAreaVpocStep[] = [];
+  const record = (timeMs: number, price: number): void => {
+    if (!Number.isFinite(timeMs)) return;
+    const last = history[history.length - 1];
+    if (last && last.price === price) return;
+    const orderedTimeMs = last ? Math.max(timeMs, last.timeMs) : timeMs;
+    history.push({ timeMs: orderedTimeMs, price });
+  };
+  const vpocPriceFor = (levels: Map<number, number>): number | null => {
+    const stats = summarizeProfile(levels, tickSize);
+    if (!stats) return null;
+    return ticksToPrice(stats.pocTick, tickSize, precision);
+  };
+
+  if (buckets && buckets.length > 0) {
+    const inSession = buckets
+      .map((bucket) => ({
+        timeMs: Number.isFinite(bucket.timeSec) ? Math.floor(bucket.timeSec) * 1000 : Number.NaN,
+        levels: Array.isArray(bucket.levels) ? bucket.levels : [],
+      }))
+      .filter(
+        (bucket) =>
+          Number.isFinite(bucket.timeMs) &&
+          bucket.timeMs >= session.sessionStartMs &&
+          bucket.timeMs < session.sessionEndMs,
+      )
+      .sort((a, b) => a.timeMs - b.timeMs);
+    const cumulative = new Map<number, number>();
+    for (const bucket of inSession) {
+      for (const level of bucket.levels) {
+        if (!Number.isFinite(level.price) || level.price <= 0) continue;
+        if (!Number.isFinite(level.volume) || level.volume <= 0) continue;
+        const key = priceToTicks(level.price, tickSize);
+        cumulative.set(key, (cumulative.get(key) ?? 0) + level.volume);
+      }
+      const vpocPrice = vpocPriceFor(cumulative);
+      if (vpocPrice !== null) record(bucket.timeMs, vpocPrice);
+    }
+  }
+
+  const finalVpoc = vpocPriceFor(finalLevels);
+  if (finalVpoc !== null) {
+    const last = history[history.length - 1];
+    if (!last || last.price !== finalVpoc) record(fallbackTimeMs, finalVpoc);
+  }
+  return history;
+}
+
 export interface VolumeProfileSeedInput {
   levels: ValueAreaLevel[];
   /** Chronological buckets used to reconstruct the developing VPOC step path. */
@@ -291,7 +533,27 @@ export interface VolumeProfileSeedInput {
   complete: boolean;
   source: ValueAreaSource;
   coverageStartMs?: number;
-  session?: RthSessionInfo;
+  session?: SessionWindow;
+}
+
+export interface CompletedProfileSeedInput {
+  session: SessionWindow;
+  levels: ValueAreaLevel[];
+  buckets?: ValueAreaBucket[];
+  complete: boolean;
+  source: ValueAreaSource;
+  nowMs: number;
+  /** Mark as the immediately previous completed session reference. */
+  previous?: boolean;
+}
+
+export interface PreviousProfileSeedInput {
+  levels: ValueAreaLevel[];
+  buckets?: ValueAreaBucket[];
+  session: SessionWindow;
+  complete: boolean;
+  source: ValueAreaSource;
+  nowMs: number;
 }
 
 export interface ValueProfileEngineOptions {
@@ -306,7 +568,12 @@ export class VolumeProfileEngine {
   private readonly valueAreaPercent: number;
   private readonly now: () => number;
   private readonly levels = new Map<number, number>();
-  private session: RthSessionInfo | null = null;
+  private activeSession: SessionWindow | null = null;
+  private activeKey: string | null = null;
+  private clockInitialized = false;
+  private previousSessionKey: string | null = null;
+  private previousValueArea: PreviousValueAreaSnapshot | null = null;
+  private readonly completedSessions = new Map<string, ValueAreaSessionProfile>();
   private totalVolume = 0;
   private complete = false;
   private coverageStartMs?: number;
@@ -332,35 +599,91 @@ export class VolumeProfileEngine {
     this.advanceClock(this.now());
   }
 
-  /** Re-evaluate the CT session clock; resets at a new RTH date, freezes at 16:00. */
+  /**
+   * Re-evaluate the CT session clock. At a session end the finished profile is
+   * archived as previousValueArea and the active profile is cleared; at the
+   * next session start the active profile starts fresh.
+   */
   advanceClock(nowMs: number = this.now()): boolean {
-    const info = getRthSession(nowMs);
-    if (!this.session || this.session.sessionDate !== info.sessionDate) {
-      this.resetForSession(info, nowMs);
-      return true;
-    }
-    if (this.session.phase !== info.phase) {
-      this.session = { ...info };
+    const context = getMarketSessionContext(nowMs);
+    const nextActive = context.active;
+    const nextKey = nextActive ? nextActive.sessionKey : null;
+
+    if (!this.clockInitialized) {
+      this.clockInitialized = true;
+      this.activeSession = nextActive ? cloneSession(nextActive) : null;
+      this.activeKey = nextKey;
       this.updatedAt = nowMs;
       this.invalidate();
-      return true;
+      return false;
     }
-    this.session = { ...info };
-    return false;
+
+    if (nextKey === this.activeKey) {
+      this.activeSession = nextActive ? cloneSession(nextActive) : null;
+      return false;
+    }
+
+    if (this.activeSession) this.archiveCurrentAsPrevious(nowMs);
+    this.activeSession = nextActive ? cloneSession(nextActive) : null;
+    this.activeKey = nextKey;
+    this.clearCurrent(nowMs);
+    this.invalidate();
+    return true;
   }
 
-  getSession(): RthSessionInfo | null {
-    return this.session ? { ...this.session } : null;
+  getSession(): SessionWindow | null {
+    return this.activeSession ? cloneSession(this.activeSession) : null;
   }
 
   getNextBoundaryMs(nowMs: number = this.now()): number {
-    return getNextRthBoundary(nowMs);
+    return getMarketSessionContext(nowMs).nextBoundaryMs;
+  }
+
+  getPreviousValueArea(): PreviousValueAreaSnapshot | undefined {
+    return this.previousValueArea ? { ...this.previousValueArea } : undefined;
+  }
+
+  /** All loaded/completed session profiles plus the active profile (if it has volume). */
+  getSessionProfiles(): ValueAreaSessionProfile[] {
+    const profiles: ValueAreaSessionProfile[] = [];
+    for (const profile of this.completedSessions.values()) {
+      profiles.push({
+        ...profile,
+        previous: profile.sessionKey === this.previousSessionKey,
+        vpocHistory: profile.vpocHistory.map((step) => ({ ...step })),
+        levels: profile.levels.map((level) => ({ ...level })),
+      });
+    }
+    if (this.activeSession && this.levels.size > 0 && this.totalVolume > 0) {
+      const calculated = calculateValueArea(this.levels, this.tickSize, this.valueAreaPercent);
+      if (calculated) {
+        profiles.push({
+          sessionKey: this.activeSession.sessionKey,
+          sessionKind: this.activeSession.kind,
+          sessionDate: this.activeSession.sessionDate,
+          sessionStartMs: this.activeSession.sessionStartMs,
+          sessionEndMs: this.activeSession.sessionEndMs,
+          active: true,
+          previous: false,
+          vpoc: calculated.vpoc,
+          vah: calculated.vah,
+          val: calculated.val,
+          totalVolume: this.totalVolume,
+          complete: this.complete,
+          source: this.source,
+          updatedAt: this.updatedAt,
+          vpocHistory: this.vpocHistory.map((step) => ({ ...step })),
+          levels: this.getLevels(),
+        });
+      }
+    }
+    return profiles.sort((a, b) => a.sessionStartMs - b.sessionStartMs);
   }
 
   /**
-   * Add a real live trade. It only counts while the current wall-clock session
-   * is accumulating (08:30-16:00 CT weekday) and the trade timestamp lies in
-   * that same RTH window. Snapshot seeds must never be passed here.
+   * Add a real live trade. It only counts while the wall-clock session is
+   * actively accumulating and the trade timestamp lies in that same session.
+   * Snapshot seeds must never be passed here.
    */
   addTrade(
     price: number,
@@ -373,8 +696,8 @@ export class VolumeProfileEngine {
     if (!Number.isFinite(eventTimeMs) || eventTimeMs <= 0) return { added: false, sessionChanged: false };
 
     const sessionChanged = this.advanceClock(nowMs);
-    const session = this.session;
-    if (!session || session.phase !== 'accumulating') return { added: false, sessionChanged };
+    const session = this.activeSession;
+    if (!session) return { added: false, sessionChanged };
     if (eventTimeMs < session.sessionStartMs || eventTimeMs >= session.sessionEndMs) {
       return { added: false, sessionChanged };
     }
@@ -389,38 +712,110 @@ export class VolumeProfileEngine {
     return { added: true, sessionChanged };
   }
 
-  /** Replace the whole profile with a session seed (startup/reconnect/frozen view). */
+  /** Replace the active profile with a session seed (startup/reconnect view). */
   seed(input: VolumeProfileSeedInput): void {
-    const info = input.session ?? getRthSession(input.nowMs);
-    this.session = { ...info };
-    this.levels.clear();
-    this.totalVolume = 0;
-    for (const level of input.levels) {
-      if (!Number.isFinite(level.price) || level.price <= 0) continue;
-      if (!Number.isFinite(level.volume) || level.volume <= 0) continue;
-      const key = priceToTicks(level.price, this.tickSize);
-      this.levels.set(key, (this.levels.get(key) ?? 0) + level.volume);
-      this.totalVolume += level.volume;
+    const context = getMarketSessionContext(input.nowMs);
+    const session = input.session ?? context.active;
+    if (!session) {
+      this.clockInitialized = true;
+      this.activeKey = null;
+      this.activeSession = null;
+      this.clearCurrent(input.nowMs);
+      this.invalidate();
+      return;
     }
+
+    this.clockInitialized = true;
+    this.activeSession = cloneSession(session);
+    this.activeKey = session.sessionKey;
+    this.completedSessions.delete(session.sessionKey);
+    const normalized = normalizeLevelsMap(input.levels, this.tickSize);
+    this.levels.clear();
+    for (const [tick, volume] of normalized.map) this.levels.set(tick, volume);
+    this.totalVolume = normalized.totalVolume;
     this.complete = input.complete;
     this.coverageStartMs = input.coverageStartMs;
     this.source = input.source;
     this.updatedAt = input.nowMs;
-    this.vpocHistory = [];
-
-    const finalVpoc = this.vpocPriceFor(this.levels);
-    if (finalVpoc !== null) {
-      this.buildSeedHistory(input.buckets, info);
-      const last = this.vpocHistory[this.vpocHistory.length - 1];
-      if (!last || last.price !== finalVpoc) {
-        const fallbackTimeMs =
-          info.phase === 'frozen'
-            ? Math.max(info.sessionStartMs, info.sessionEndMs - 1000)
-            : Math.min(Math.max(input.nowMs, info.sessionStartMs), info.sessionEndMs - 1);
-        this.recordVpocStep(fallbackTimeMs, finalVpoc);
-      }
-    }
+    const fallbackTimeMs =
+      input.nowMs >= session.sessionEndMs
+        ? Math.max(session.sessionStartMs, session.sessionEndMs - 1000)
+        : Math.min(Math.max(input.nowMs, session.sessionStartMs), session.sessionEndMs - 1);
+    this.vpocHistory = buildVpocHistoryForSession(
+      this.levels,
+      input.buckets,
+      session,
+      this.tickSize,
+      this.precision,
+      fallbackTimeMs,
+    );
     this.invalidate();
+  }
+
+  /** Add/replace a completed session profile (used for previous and historical sessions). */
+  seedCompletedSession(input: CompletedProfileSeedInput): void {
+    const normalized = normalizeLevelsMap(input.levels, this.tickSize);
+    const calculated = calculateValueArea(normalized.map, this.tickSize, this.valueAreaPercent);
+    if (!calculated || normalized.totalVolume <= 0) {
+      this.completedSessions.delete(input.session.sessionKey);
+      if (input.previous) {
+        this.previousValueArea = null;
+        this.previousSessionKey = null;
+      }
+      return;
+    }
+    const fallbackTimeMs = Math.max(
+      input.session.sessionStartMs,
+      input.session.sessionEndMs - 1000,
+    );
+    const vpocHistory = buildVpocHistoryForSession(
+      normalized.map,
+      input.buckets,
+      input.session,
+      this.tickSize,
+      this.precision,
+      fallbackTimeMs,
+    );
+    const profile: ValueAreaSessionProfile = {
+      sessionKey: input.session.sessionKey,
+      sessionKind: input.session.kind,
+      sessionDate: input.session.sessionDate,
+      sessionStartMs: input.session.sessionStartMs,
+      sessionEndMs: input.session.sessionEndMs,
+      active: false,
+      previous: false,
+      vpoc: calculated.vpoc,
+      vah: calculated.vah,
+      val: calculated.val,
+      totalVolume: normalized.totalVolume,
+      complete: input.complete,
+      source: input.source,
+      updatedAt: input.nowMs,
+      vpocHistory,
+      levels: mapToValueAreaLevels(normalized.map, this.tickSize, this.precision),
+    };
+    this.completedSessions.set(input.session.sessionKey, profile);
+    if (input.previous) {
+      this.previousSessionKey = input.session.sessionKey;
+      this.previousValueArea = {
+        vpoc: profile.vpoc,
+        vah: profile.vah,
+        val: profile.val,
+        totalVolume: profile.totalVolume,
+        sessionKind: profile.sessionKind,
+        sessionDate: profile.sessionDate,
+        sessionStartMs: profile.sessionStartMs,
+        sessionEndMs: profile.sessionEndMs,
+        complete: profile.complete,
+        source: profile.source,
+        updatedAt: input.nowMs,
+      };
+    }
+  }
+
+  /** Seed the final VAH/VAL/VPOC summary of the previous completed session. */
+  seedPrevious(input: PreviousProfileSeedInput): void {
+    this.seedCompletedSession({ ...input, previous: true });
   }
 
   getLevelCount(): number {
@@ -444,7 +839,7 @@ export class VolumeProfileEngine {
     if (this.cachedSnapshot && this.cachedVersion === this.version) {
       return this.cloneSnapshot(this.cachedSnapshot);
     }
-    const session = this.session;
+    const session = this.activeSession;
     const base = {
       totalVolume: this.totalVolume,
       complete: this.complete,
@@ -453,6 +848,7 @@ export class VolumeProfileEngine {
       vpocHistory: this.vpocHistory.map((step) => ({ ...step })),
       ...(session
         ? {
+            sessionKind: session.kind,
             sessionDate: session.sessionDate,
             sessionStartMs: session.sessionStartMs,
             sessionEndMs: session.sessionEndMs,
@@ -462,7 +858,9 @@ export class VolumeProfileEngine {
     };
 
     let snapshot: ValueAreaSnapshot;
-    if (!session || this.levels.size === 0 || this.totalVolume <= 0) {
+    if (!session) {
+      snapshot = { ...base, vpoc: null, vah: null, val: null, phase: 'between' };
+    } else if (this.levels.size === 0 || this.totalVolume <= 0) {
       snapshot = { ...base, vpoc: null, vah: null, val: null, phase: 'empty' };
     } else {
       const calculated = calculateValueArea(this.levels, this.tickSize, this.valueAreaPercent);
@@ -472,7 +870,7 @@ export class VolumeProfileEngine {
             vpoc: calculated.vpoc,
             vah: calculated.vah,
             val: calculated.val,
-            phase: session.phase === 'accumulating' ? 'accumulating' : 'frozen',
+            phase: 'accumulating',
           }
         : { ...base, vpoc: null, vah: null, val: null, phase: 'empty' };
     }
@@ -499,36 +897,58 @@ export class VolumeProfileEngine {
     this.vpocHistory.push({ timeMs: orderedTimeMs, price });
   }
 
-  private buildSeedHistory(buckets: ValueAreaBucket[] | undefined, session: RthSessionInfo): void {
-    if (!buckets || buckets.length === 0) return;
-    const inSession = buckets
-      .map((bucket) => ({
-        timeMs: Number.isFinite(bucket.timeSec) ? Math.floor(bucket.timeSec) * 1000 : Number.NaN,
-        levels: Array.isArray(bucket.levels) ? bucket.levels : [],
-      }))
-      .filter(
-        (bucket) =>
-          Number.isFinite(bucket.timeMs) &&
-          bucket.timeMs >= session.sessionStartMs &&
-          bucket.timeMs < session.sessionEndMs,
-      )
-      .sort((a, b) => a.timeMs - b.timeMs);
-
-    const cumulative = new Map<number, number>();
-    for (const bucket of inSession) {
-      for (const level of bucket.levels) {
-        if (!Number.isFinite(level.price) || level.price <= 0) continue;
-        if (!Number.isFinite(level.volume) || level.volume <= 0) continue;
-        const key = priceToTicks(level.price, this.tickSize);
-        cumulative.set(key, (cumulative.get(key) ?? 0) + level.volume);
-      }
-      const vpocPrice = this.vpocPriceFor(cumulative);
-      if (vpocPrice !== null) this.recordVpocStep(bucket.timeMs, vpocPrice);
+  private archiveCurrentAsPrevious(nowMs: number): void {
+    const session = this.activeSession;
+    if (!session) return;
+    if (this.levels.size === 0 || this.totalVolume <= 0) {
+      this.completedSessions.delete(session.sessionKey);
+      this.previousValueArea = null;
+      this.previousSessionKey = null;
+      return;
     }
+    const calculated = calculateValueArea(this.levels, this.tickSize, this.valueAreaPercent);
+    if (!calculated) {
+      this.completedSessions.delete(session.sessionKey);
+      this.previousValueArea = null;
+      this.previousSessionKey = null;
+      return;
+    }
+    const profile: ValueAreaSessionProfile = {
+      sessionKey: session.sessionKey,
+      sessionKind: session.kind,
+      sessionDate: session.sessionDate,
+      sessionStartMs: session.sessionStartMs,
+      sessionEndMs: session.sessionEndMs,
+      active: false,
+      previous: false,
+      vpoc: calculated.vpoc,
+      vah: calculated.vah,
+      val: calculated.val,
+      totalVolume: this.totalVolume,
+      complete: this.complete,
+      source: this.source,
+      updatedAt: nowMs,
+      vpocHistory: this.vpocHistory.map((step) => ({ ...step })),
+      levels: this.getLevels(),
+    };
+    this.completedSessions.set(session.sessionKey, profile);
+    this.previousSessionKey = session.sessionKey;
+    this.previousValueArea = {
+      vpoc: profile.vpoc,
+      vah: profile.vah,
+      val: profile.val,
+      totalVolume: profile.totalVolume,
+      sessionKind: profile.sessionKind,
+      sessionDate: profile.sessionDate,
+      sessionStartMs: profile.sessionStartMs,
+      sessionEndMs: profile.sessionEndMs,
+      complete: profile.complete,
+      source: profile.source,
+      updatedAt: nowMs,
+    };
   }
 
-  private resetForSession(info: RthSessionInfo, nowMs: number): void {
-    this.session = { ...info };
+  private clearCurrent(nowMs: number): void {
     this.levels.clear();
     this.totalVolume = 0;
     this.complete = false;
@@ -536,7 +956,6 @@ export class VolumeProfileEngine {
     this.source = 'live';
     this.updatedAt = nowMs;
     this.vpocHistory = [];
-    this.invalidate();
   }
 
   private invalidate(): void {

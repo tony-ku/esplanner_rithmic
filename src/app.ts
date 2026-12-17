@@ -126,6 +126,7 @@ export function createApp(options: CreateAppOptions): AppInstance {
     const includeLevels = req.query.levels === '1' || req.query.levels === 'true';
     res.json({
       valueArea: state.getValueArea() ?? null,
+      previousValueArea: state.getPreviousValueArea() ?? null,
       ...(includeLevels ? { levels: state.getValueAreaLevels() } : {}),
       serverTime: Date.now(),
     });

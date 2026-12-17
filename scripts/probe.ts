@@ -4,7 +4,7 @@ import path from 'node:path';
 import { loadConfig, type AppConfig } from '../src/config.js';
 import { createLogger } from '../src/logging.js';
 import { findProjectRoot, resolveProjectPath } from '../src/paths.js';
-import { getRthSession, VolumeProfileEngine } from '../src/domain/valueArea.js';
+import { getMarketSessionContext, VolumeProfileEngine } from '../src/domain/valueArea.js';
 import { discoverGateways, discoverSystems } from '../src/providers/rprotocol/discovery.js';
 import { RProtocolProvider } from '../src/providers/rprotocol/rprotocolProvider.js';
 import type { ProviderEvent } from '../src/providers/provider.js';
@@ -18,7 +18,7 @@ function usage(): void {
       '  --systems                         List Rithmic systems from RITHMIC_WS_URL (template 16/17)',
       '  --gateways [--system NAME]        List gateways for a system (template 20/21)',
       '  --markets [--seconds N]           Log in, subscribe LAST_TRADE|BBO|ORDER_BOOK, print sanitized events',
-      '  --profile                         Load the current/frozen RTH volume profile (native 208/209, tick 206/207 fallback)',
+      '  --profile                         Load the active RTH/evening volume profile + prior session (native 208/209, tick 206/207 fallback)',
       '',
       'Environment: RITHMIC_WS_URL and RITHMIC_CA_FILE for discovery; full R|Protocol .env for --markets/--profile.',
       'Credentials are read from .env only and are never printed.',
@@ -222,18 +222,14 @@ async function runProfile(): Promise<void> {
   try {
     const instrument = await provider.start();
     const nowMs = Date.now();
-    const session = getRthSession(nowMs);
-    let fromSec: number;
-    let toSec: number;
-    if (session.phase === 'accumulating') {
-      fromSec = Math.ceil(session.sessionStartMs / 1000);
-      toSec = Math.floor(nowMs / 1000);
-    } else {
-      fromSec = Math.floor(session.sessionStartMs / 1000);
-      toSec = Math.floor(session.sessionEndMs / 1000) - 1;
-    }
+    const context = getMarketSessionContext(nowMs);
+    const active = context.active;
+    const session = active ?? context.previous;
+    if (!session) throw new Error('No RTH/evening profile session is available');
+    const fromSec = Math.floor(session.sessionStartMs / 1000);
+    const toSec = active ? Math.floor(nowMs / 1000) : Math.floor(session.sessionEndMs / 1000) - 1;
     process.stdout.write(
-      `Profile session ${session.sessionDate} (${session.phase}) ${new Date(session.sessionStartMs).toISOString()} .. ${new Date(session.sessionEndMs).toISOString()}\n`,
+      `Profile session ${session.kind} ${session.sessionDate} ${active ? '(accumulating)' : '(last completed)'} ${new Date(session.sessionStartMs).toISOString()} .. ${new Date(session.sessionEndMs).toISOString()}\n`,
     );
     const slice = await provider.loadVolumeProfile({
       symbol: instrument.symbol,
@@ -243,21 +239,47 @@ async function runProfile(): Promise<void> {
       mode: 'native-first',
     });
     const engine = new VolumeProfileEngine({ tickSize: instrument.tickSize, now: () => nowMs });
+    const seedNowMs = active ? nowMs : session.sessionEndMs - 1;
     engine.seed({
       levels: slice.levels,
       buckets: slice.buckets,
-      nowMs,
+      nowMs: seedNowMs,
       session,
       complete: slice.complete,
       source: slice.source,
       coverageStartMs: slice.complete ? session.sessionStartMs : undefined,
     });
+    if (active && context.previous) {
+      const prev = context.previous;
+      try {
+        const prevSlice = await provider.loadVolumeProfile({
+          symbol: instrument.symbol,
+          exchange: instrument.exchange,
+          fromSec: Math.floor(prev.sessionStartMs / 1000),
+          toSec: Math.floor(prev.sessionEndMs / 1000) - 1,
+          mode: 'native-first',
+        });
+        engine.seedPrevious({
+          levels: prevSlice.levels,
+          session: prev,
+          complete: prevSlice.complete,
+          source: prevSlice.source,
+          nowMs,
+        });
+      } catch {
+        // Optional diagnostic; active profile output is still useful.
+      }
+    }
     const snapshot = engine.getSnapshot();
+    const previous = engine.getPreviousValueArea();
     const topLevels = [...slice.levels].sort((a, b) => b.volume - a.volume).slice(0, 8);
     process.stdout.write(
       [
         `Source: ${slice.source} complete=${slice.complete} priceLevels=${slice.levels.length} totalVolume=${snapshot.totalVolume}`,
         `VPOC=${snapshot.vpoc ?? '—'} VAH=${snapshot.vah ?? '—'} VAL=${snapshot.val ?? '—'}`,
+        previous
+          ? `Previous ${previous.sessionKind} ${previous.sessionDate}: VPOC=${previous.vpoc ?? '—'} VAH=${previous.vah ?? '—'} VAL=${previous.val ?? '—'}`
+          : 'Previous session: —',
         `Top price levels: ${topLevels.map((level) => `${level.price}x${level.volume}`).join(', ') || '—'}`,
         '',
       ].join('\n'),

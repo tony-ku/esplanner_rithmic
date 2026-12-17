@@ -1,10 +1,11 @@
 import { BarEngine } from './barEngine.js';
-import { VolumeProfileEngine, type RthSessionInfo } from './valueArea.js';
+import { VolumeProfileEngine, type SessionWindow } from './valueArea.js';
 import type {
   Bar,
   BookSnapshot,
   Instrument,
   MarketSnapshot,
+  PreviousValueAreaSnapshot,
   ProviderKind,
   ProviderStatus,
   PublicState,
@@ -104,6 +105,14 @@ export class MarketState {
     return this.profileEngine?.getLevels() ?? [];
   }
 
+  getPreviousValueArea(): PreviousValueAreaSnapshot | undefined {
+    return this.profileEngine?.getPreviousValueArea();
+  }
+
+  getSessionProfiles() {
+    return this.profileEngine?.getSessionProfiles() ?? [];
+  }
+
   addProfileTrade(trade: Trade): void {
     if (!this.profileEngine || trade.isSnapshot) return;
     this.profileEngine.addTrade(trade.price, trade.size, trade.eventTimeMs, this.now());
@@ -115,7 +124,7 @@ export class MarketState {
     complete: boolean;
     source: ValueAreaSource;
     coverageStartMs?: number;
-    session?: RthSessionInfo;
+    session?: SessionWindow;
     nowMs?: number;
   }): void {
     if (!this.profileEngine) return;
@@ -127,6 +136,46 @@ export class MarketState {
       coverageStartMs: input.coverageStartMs,
       session: input.session,
       nowMs: input.nowMs ?? this.now(),
+    });
+  }
+
+  seedPreviousValueArea(input: {
+    levels: ValueAreaLevel[];
+    buckets?: ValueAreaBucket[];
+    session: SessionWindow;
+    complete: boolean;
+    source: ValueAreaSource;
+    nowMs?: number;
+  }): void {
+    if (!this.profileEngine) return;
+    this.profileEngine.seedPrevious({
+      levels: input.levels,
+      buckets: input.buckets,
+      session: input.session,
+      complete: input.complete,
+      source: input.source,
+      nowMs: input.nowMs ?? this.now(),
+    });
+  }
+
+  seedCompletedSession(input: {
+    levels: ValueAreaLevel[];
+    buckets?: ValueAreaBucket[];
+    session: SessionWindow;
+    complete: boolean;
+    source: ValueAreaSource;
+    nowMs?: number;
+    previous?: boolean;
+  }): void {
+    if (!this.profileEngine) return;
+    this.profileEngine.seedCompletedSession({
+      levels: input.levels,
+      buckets: input.buckets,
+      session: input.session,
+      complete: input.complete,
+      source: input.source,
+      nowMs: input.nowMs ?? this.now(),
+      previous: input.previous,
     });
   }
 
@@ -197,6 +246,10 @@ export class MarketState {
     if (book) state.book = book;
     const valueArea = this.profileEngine?.getSnapshot();
     if (valueArea) state.valueArea = valueArea;
+    if (this.profileEngine) state.valueAreaLevels = this.profileEngine.getLevels();
+    const previousValueArea = this.profileEngine?.getPreviousValueArea();
+    if (previousValueArea) state.previousValueArea = previousValueArea;
+    if (this.profileEngine) state.sessionProfiles = this.profileEngine.getSessionProfiles();
     return state;
   }
 

@@ -1,5 +1,10 @@
 import type { Logger } from '../logging.js';
-import { getRthSession, type RthSessionInfo } from '../domain/valueArea.js';
+import {
+  getMarketSessionContext,
+  listProfileSessionsBetween,
+  type MarketSessionContext,
+  type SessionWindow,
+} from '../domain/valueArea.js';
 import type {
   Bar,
   Instrument,
@@ -14,6 +19,8 @@ import {
   ProviderException,
   type MarketDataProvider,
   type ProviderEvent,
+  type VolumeProfileRequest,
+  type VolumeProfileSlice,
 } from '../providers/provider.js';
 
 export type ServiceEvent =
@@ -34,8 +41,8 @@ export interface MarketServiceOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-interface ProfileSeedResult {
-  session: RthSessionInfo;
+interface CurrentProfileSeed {
+  session: SessionWindow;
   levels: ValueAreaLevel[];
   buckets: ValueAreaBucket[];
   complete: boolean;
@@ -45,9 +52,25 @@ interface ProfileSeedResult {
   seeded: boolean;
   /** Inclusive last second covered by the historical seed, or null if no seed. */
   coveredThroughSec: number | null;
-  /** Cutoff second used for live handoff while accumulating, or null for frozen sessions. */
-  cutoffSec: number | null;
+  cutoffSec: number;
 }
+
+interface CompletedProfileSeed {
+  session: SessionWindow;
+  levels: ValueAreaLevel[];
+  buckets: ValueAreaBucket[];
+  complete: boolean;
+  source: ValueAreaSource;
+  seeded: boolean;
+}
+
+interface ProfileSeeds {
+  current: CurrentProfileSeed | null;
+  completed: CompletedProfileSeed[];
+  previousSessionKey: string | null;
+}
+
+type LoadVolumeProfile = (request: VolumeProfileRequest) => Promise<VolumeProfileSlice>;
 
 function sleepDefault(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -112,9 +135,9 @@ export class MarketService {
         fromSec,
         toSec: nowSec,
       });
-      const seedPromise = this.buildProfileSeed(instrument, streamCutoffSec, nowMs);
+      const seedsPromise = this.buildProfileSeeds(instrument, streamCutoffSec, nowMs);
 
-      const [history, seed] = await Promise.all([historyPromise, seedPromise]);
+      const [history, seeds] = await Promise.all([historyPromise, seedsPromise]);
 
       const appliedHistory = this.state.loadHistoryBars(history.bars);
       for (const bar of appliedHistory) this.emit({ type: 'bar', bar });
@@ -124,21 +147,27 @@ export class MarketService {
         pages: history.pages,
       });
 
-      this.applyProfileSeed(seed);
-      this.logger.info('Value area profile seeded', {
-        sessionDate: seed.session.sessionDate,
-        phase: seed.session.phase,
-        levels: seed.levels.length,
-        complete: seed.complete,
-        source: seed.source,
-        cutoffSec: seed.cutoffSec,
+      this.applyProfileSeeds(seeds);
+      this.logger.info('Value area profiles seeded', {
+        active: seeds.current
+          ? {
+              kind: seeds.current.session.kind,
+              date: seeds.current.session.sessionDate,
+              levels: seeds.current.levels.length,
+              complete: seeds.current.complete,
+              source: seeds.current.source,
+              cutoffSec: seeds.current.cutoffSec,
+            }
+          : null,
+        completedSessions: seeds.completed.filter((seed) => seed.seeded).length,
+        previousSessionKey: seeds.previousSessionKey,
       });
       this.scheduleProfileBoundary();
 
       const buffered = this.buffer ?? [];
       this.buffer = null;
       this.initializing = false;
-      for (const event of buffered) this.applyStartupEvent(event, seed);
+      for (const event of buffered) this.applyStartupEvent(event, seeds.current);
       this.emit({ type: 'state' });
       this.emit({ type: 'ready' });
       this.logger.info('Market service ready', { bars: this.state.getBars().length });
@@ -199,7 +228,7 @@ export class MarketService {
     this.applyLiveEvent(event);
   }
 
-  private applyStartupEvent(event: ProviderEvent, seed: ProfileSeedResult): void {
+  private applyStartupEvent(event: ProviderEvent, seed: CurrentProfileSeed | null): void {
     if (event.type !== 'trade') {
       this.applyLiveEvent(event);
       return;
@@ -213,9 +242,12 @@ export class MarketService {
     if (bar) this.emit({ type: 'bar', bar });
   }
 
-  private shouldApplyBufferedProfileTrade(trade: Trade, seed: ProfileSeedResult): boolean {
+  private shouldApplyBufferedProfileTrade(trade: Trade, seed: CurrentProfileSeed | null): boolean {
     if (trade.isSnapshot) return false;
-    if (seed.session.phase !== 'accumulating') return false;
+    if (!seed) return true; // Between sessions at seed time; let the engine clock decide.
+    if (trade.eventTimeMs < seed.session.sessionStartMs || trade.eventTimeMs >= seed.session.sessionEndMs) {
+      return false;
+    }
     if (seed.seeded && seed.coveredThroughSec !== null) {
       return Math.floor(trade.eventTimeMs / 1000) > seed.coveredThroughSec;
     }
@@ -253,74 +285,107 @@ export class MarketService {
     }
   }
 
-  private async buildProfileSeed(
+  private completedWindowsFor(
+    context: MarketSessionContext,
+    referenceNowMs: number,
+  ): SessionWindow[] {
+    const nowSec = Math.floor(referenceNowMs / 1000);
+    const historyFromMs =
+      (nowSec - Math.max(1, this.options.historyHours) * 3600) * 1000;
+    const byKey = new Map<string, SessionWindow>();
+    if (context.previous) byKey.set(context.previous.sessionKey, context.previous);
+    for (const session of listProfileSessionsBetween(historyFromMs, referenceNowMs)) {
+      if (context.active && session.sessionKey === context.active.sessionKey) continue;
+      if (session.sessionEndMs > referenceNowMs) continue;
+      if (session.sessionEndMs <= historyFromMs) continue;
+      byKey.set(session.sessionKey, session);
+    }
+    return [...byKey.values()].sort((a, b) => a.sessionStartMs - b.sessionStartMs);
+  }
+
+  private async buildProfileSeeds(
     instrument: Instrument,
     cutoffSec: number,
     referenceNowMs: number,
-  ): Promise<ProfileSeedResult> {
-    const session = getRthSession(referenceNowMs);
-    if (!this.provider.loadVolumeProfile) {
-      return this.unavailableSeed(session);
-    }
-    const load = this.provider.loadVolumeProfile.bind(this.provider);
+  ): Promise<ProfileSeeds> {
+    const context = getMarketSessionContext(referenceNowMs);
+    const active = context.active;
+    const previousSessionKey = context.previous?.sessionKey ?? null;
+    const load = this.provider.loadVolumeProfile
+      ? this.provider.loadVolumeProfile.bind(this.provider)
+      : undefined;
     const symbol = instrument.symbol;
     const exchange = instrument.exchange;
 
-    if (session.phase === 'frozen') {
-      const fromSec = Math.floor(session.sessionStartMs / 1000);
-      const toSec = Math.floor(session.sessionEndMs / 1000) - 1;
-      if (toSec < fromSec) return this.unavailableSeed(session);
-      try {
-        const slice = await load({ symbol, exchange, fromSec, toSec, mode: 'native-first' });
-        return {
-          session,
-          levels: slice.levels,
-          buckets: slice.buckets ?? [],
-          complete: slice.complete,
-          source: slice.source,
-          coverageStartMs: slice.complete ? session.sessionStartMs : slice.coverageStartMs,
-          seeded: true,
-          coveredThroughSec: toSec,
-          cutoffSec: null,
-        };
-      } catch (error) {
-        const pe = error instanceof ProviderException ? error : new ProviderException('PROFILE_SEED_FAILED', error instanceof Error ? error.message : String(error), true);
-        this.logger.warn('Value area profile seed failed for frozen session', { code: pe.code, error: pe.message });
-        return this.unavailableSeed(session);
-      }
+    if (!load) {
+      return {
+        current: active ? this.unavailableCurrentSeed(active, Math.floor(cutoffSec)) : null,
+        completed: [],
+        previousSessionKey,
+      };
     }
 
-    const fromSec = Math.ceil(session.sessionStartMs / 1000);
-    const targetCutoffSec = Math.max(fromSec, Math.floor(cutoffSec));
+    if (!active) {
+      const windows = this.completedWindowsFor(context, referenceNowMs);
+      const completed = await Promise.all(
+        windows.map((session) => this.loadCompletedSeed(load, symbol, exchange, session)),
+      );
+      return { current: null, completed, previousSessionKey };
+    }
+
+    const targetCutoffSec = Math.max(
+      Math.floor(active.sessionStartMs / 1000),
+      Math.floor(cutoffSec),
+    );
     await this.waitForSecondToClose(targetCutoffSec);
-    if (this.stopping) return this.unavailableSeed(session);
+    if (this.stopping) {
+      return {
+        current: this.unavailableCurrentSeed(active, targetCutoffSec),
+        completed: [],
+        previousSessionKey,
+      };
+    }
 
     const afterWait = this.now();
-    const currentSession = getRthSession(afterWait);
-    if (currentSession.sessionDate !== session.sessionDate || currentSession.phase !== 'accumulating') {
-      // Crossed a session boundary while waiting for the cutoff second.
-      return this.buildProfileSeed(instrument, Math.floor(afterWait / 1000), afterWait);
+    const currentContext = getMarketSessionContext(afterWait);
+    if (!currentContext.active || currentContext.active.sessionKey !== active.sessionKey) {
+      // Session boundary crossed while waiting for the cutoff second.
+      return this.buildProfileSeeds(instrument, Math.floor(afterWait / 1000), afterWait);
     }
 
-    if (!this.provider.loadVolumeProfile) return this.unavailableSeed(currentSession);
+    const activeSession = currentContext.active;
+    const windows = this.completedWindowsFor(currentContext, afterWait);
+    const [current, ...completed] = await Promise.all([
+      this.loadCurrentSeed(load, symbol, exchange, activeSession, targetCutoffSec),
+      ...windows.map((session) => this.loadCompletedSeed(load, symbol, exchange, session)),
+    ]);
+    return {
+      current,
+      completed,
+      previousSessionKey: currentContext.previous?.sessionKey ?? null,
+    };
+  }
+
+  private async loadCurrentSeed(
+    load: LoadVolumeProfile,
+    symbol: string,
+    exchange: string,
+    session: SessionWindow,
+    cutoffSec: number,
+  ): Promise<CurrentProfileSeed> {
+    const fromSec = Math.floor(session.sessionStartMs / 1000);
     try {
-      const slice = await load({
-        symbol,
-        exchange,
-        fromSec,
-        toSec: targetCutoffSec,
-        mode: 'native-first',
-      });
+      const slice = await load({ symbol, exchange, fromSec, toSec: cutoffSec, mode: 'native-first' });
       return {
-        session: currentSession,
+        session,
         levels: slice.levels,
         buckets: slice.buckets ?? [],
         complete: slice.complete,
         source: slice.source,
-        coverageStartMs: slice.complete ? currentSession.sessionStartMs : slice.coverageStartMs,
+        coverageStartMs: slice.complete ? session.sessionStartMs : slice.coverageStartMs,
         seeded: true,
-        coveredThroughSec: targetCutoffSec,
-        cutoffSec: targetCutoffSec,
+        coveredThroughSec: cutoffSec,
+        cutoffSec,
       };
     } catch (error) {
       const pe =
@@ -334,18 +399,68 @@ export class MarketService {
       this.logger.warn('Value area profile seed failed; continuing with live-only profile', {
         code: pe.code,
         error: pe.message,
+        sessionKind: session.kind,
+        sessionDate: session.sessionDate,
       });
-      return this.unavailableSeed(currentSession, targetCutoffSec);
+      return this.unavailableCurrentSeed(session, cutoffSec);
     }
   }
 
-  private async waitForSecondToClose(second: number): Promise<void> {
-    const targetMs = (second + 1) * 1000 + 25;
-    const delay = targetMs - this.now();
-    if (delay > 0) await this.sleep(delay);
+  private async loadCompletedSeed(
+    load: LoadVolumeProfile,
+    symbol: string,
+    exchange: string,
+    session: SessionWindow,
+  ): Promise<CompletedProfileSeed> {
+    const fromSec = Math.floor(session.sessionStartMs / 1000);
+    const toSec = Math.floor(session.sessionEndMs / 1000) - 1;
+    if (toSec < fromSec) {
+      return {
+        session,
+        levels: [],
+        buckets: [],
+        complete: false,
+        source: 'live',
+        seeded: false,
+      };
+    }
+    try {
+      const slice = await load({ symbol, exchange, fromSec, toSec, mode: 'native-first' });
+      return {
+        session,
+        levels: slice.levels,
+        buckets: slice.buckets ?? [],
+        complete: slice.complete,
+        source: slice.source,
+        seeded: true,
+      };
+    } catch (error) {
+      const pe =
+        error instanceof ProviderException
+          ? error
+          : new ProviderException(
+              'COMPLETED_PROFILE_SEED_FAILED',
+              error instanceof Error ? error.message : String(error),
+              true,
+            );
+      this.logger.warn('Completed session value area seed failed', {
+        code: pe.code,
+        error: pe.message,
+        sessionKind: session.kind,
+        sessionDate: session.sessionDate,
+      });
+      return {
+        session,
+        levels: [],
+        buckets: [],
+        complete: false,
+        source: 'live',
+        seeded: false,
+      };
+    }
   }
 
-  private unavailableSeed(session: RthSessionInfo, cutoffSec: number | null = null): ProfileSeedResult {
+  private unavailableCurrentSeed(session: SessionWindow, cutoffSec: number): CurrentProfileSeed {
     return {
       session,
       levels: [],
@@ -358,77 +473,117 @@ export class MarketService {
     };
   }
 
-  private applyProfileSeed(seed: ProfileSeedResult): void {
-    if (!this.state.profile) return;
-    this.state.seedValueArea({
-      levels: seed.levels,
-      buckets: seed.buckets,
-      complete: seed.complete,
-      source: seed.source,
-      coverageStartMs: seed.coverageStartMs,
-      session: seed.session,
-      nowMs: this.now(),
-    });
+  private async waitForSecondToClose(second: number): Promise<void> {
+    const targetMs = (second + 1) * 1000 + 25;
+    const delay = targetMs - this.now();
+    if (delay > 0) await this.sleep(delay);
   }
 
-  private startProfileRefresh(atMs: number): void {
-    if (!this.provider.loadVolumeProfile || !this.state.instrument) return;
+  private applyProfileSeeds(seeds: ProfileSeeds): void {
     const nowMs = this.now();
-    const session = getRthSession(nowMs);
-    if (session.phase !== 'accumulating') {
-      const changed = this.state.advanceProfileClock(nowMs);
-      this.profileBuffer = null;
-      this.profileRefreshToken += 1;
-      if (changed) this.emit({ type: 'state' });
-      this.scheduleProfileBoundary();
-      return;
+    this.state.advanceProfileClock(nowMs);
+    for (const seed of seeds.completed) {
+      if (!seed.seeded) continue;
+      this.state.seedCompletedSession({
+        levels: seed.levels,
+        buckets: seed.buckets,
+        session: seed.session,
+        complete: seed.complete,
+        source: seed.source,
+        nowMs,
+        previous: seed.session.sessionKey === seeds.previousSessionKey,
+      });
     }
+    if (seeds.current) {
+      this.state.seedValueArea({
+        levels: seeds.current.levels,
+        buckets: seeds.current.buckets,
+        complete: seeds.current.complete,
+        source: seeds.current.source,
+        coverageStartMs: seeds.current.coverageStartMs,
+        session: seeds.current.session,
+        nowMs,
+      });
+    }
+  }
 
+  private startProfileRefresh(_atMs: number): void {
+    if (!this.state.instrument) return;
     const instrument = this.state.instrument;
     const token = ++this.profileRefreshToken;
-    const cutoffSec = Math.floor(atMs / 1000);
-    const referenceNowMs = atMs;
     this.profileBuffer = [];
-    this.logger.info('Rebuilding value area profile after reconnect', {
-      sessionDate: session.sessionDate,
-      cutoffSec,
-    });
+    this.logger.info('Rebuilding value area profiles after stream ready');
 
     void (async () => {
-      const seed = await this.buildProfileSeed(instrument, cutoffSec, referenceNowMs);
-      if (token !== this.profileRefreshToken || this.stopping) return;
-
-      const completionNow = this.now();
-      const currentSession = getRthSession(completionNow);
-      const buffered = this.profileBuffer ?? [];
-      this.profileBuffer = null;
-
-      if (currentSession.sessionDate === seed.session.sessionDate && currentSession.phase === 'accumulating') {
-        const alignedSeed: ProfileSeedResult = { ...seed, session: currentSession };
-        this.applyProfileSeed(alignedSeed);
-        for (const trade of buffered) {
-          if (this.shouldApplyBufferedProfileTrade(trade, alignedSeed)) {
-            this.state.addProfileTrade(trade);
-          }
+      try {
+        let seeds: ProfileSeeds | null = null;
+        let referenceNowMs = this.now();
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (token !== this.profileRefreshToken || this.stopping) return;
+          const cutoffSec = Math.floor(referenceNowMs / 1000);
+          seeds = await this.buildProfileSeeds(instrument, cutoffSec, referenceNowMs);
+          if (token !== this.profileRefreshToken || this.stopping) return;
+          const completionNow = this.now();
+          const completionContext = getMarketSessionContext(completionNow);
+          const seededKey = seeds.current?.session.sessionKey ?? null;
+          const currentKey = completionContext.active?.sessionKey ?? null;
+          if (seededKey === currentKey) break;
+          referenceNowMs = completionNow;
+          seeds = null;
         }
-      } else {
-        // Session boundary crossed during rebuild.
-        const changed = this.state.advanceProfileClock(completionNow);
-        if (currentSession.phase === 'accumulating' && changed) {
+        if (!seeds) {
+          this.profileBuffer = null;
+          const changed = this.state.advanceProfileClock(this.now());
+          this.scheduleProfileBoundary();
+          if (changed) this.emit({ type: 'state' });
+          return;
+        }
+
+        const completionNow = this.now();
+        this.state.advanceProfileClock(completionNow);
+        const buffered = this.profileBuffer ?? [];
+        this.profileBuffer = null;
+
+        for (const seed of seeds.completed) {
+          if (!seed.seeded) continue;
+          this.state.seedCompletedSession({
+            levels: seed.levels,
+            buckets: seed.buckets,
+            session: seed.session,
+            complete: seed.complete,
+            source: seed.source,
+            nowMs: completionNow,
+            previous: seed.session.sessionKey === seeds.previousSessionKey,
+          });
+        }
+        if (seeds.current) {
           this.state.seedValueArea({
-            levels: [],
-            complete: false,
-            source: 'live',
-            session: currentSession,
+            levels: seeds.current.levels,
+            buckets: seeds.current.buckets,
+            complete: seeds.current.complete,
+            source: seeds.current.source,
+            coverageStartMs: seeds.current.coverageStartMs,
+            session: seeds.current.session,
             nowMs: completionNow,
           });
           for (const trade of buffered) {
-            if (!trade.isSnapshot) this.state.addProfileTrade(trade);
+            if (this.shouldApplyBufferedProfileTrade(trade, seeds.current)) {
+              this.state.addProfileTrade(trade);
+            }
           }
         }
+        this.scheduleProfileBoundary();
+        this.emit({ type: 'state' });
+      } catch (error) {
+        if (token !== this.profileRefreshToken || this.stopping) return;
+        this.logger.warn('Value area profile rebuild failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        this.profileBuffer = null;
+        const changed = this.state.advanceProfileClock(this.now());
+        this.scheduleProfileBoundary();
+        if (changed) this.emit({ type: 'state' });
       }
-      this.scheduleProfileBoundary();
-      this.emit({ type: 'state' });
     })();
   }
 

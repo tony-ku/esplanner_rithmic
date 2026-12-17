@@ -4,8 +4,8 @@ import {
   VolumeProfileEngine,
   calculateValueArea,
   ctWallTimeToEpochMs,
-  getNextRthBoundary,
-  getRthSession,
+  getMarketSessionContext,
+  listProfileSessionsBetween,
 } from '../../src/domain/valueArea.js';
 
 const TICK = 0.25;
@@ -18,61 +18,126 @@ function levelsFromPrices(entries: Array<[number, number]>): Map<number, number>
   return map;
 }
 
-// Thursday 2026-12-17 (CST, UTC-6): 08:30 CT = 14:30 UTC, 16:00 CT = 22:00 UTC.
-const THU_0830 = Date.UTC(2026, 11, 17, 14, 30, 0);
-const THU_1600 = Date.UTC(2026, 11, 17, 22, 0, 0);
-const THU_1000 = Date.UTC(2026, 11, 17, 16, 0, 0);
+// Thursday 2026-12-17 (CST, UTC-6): 08:30 CT = 14:30 UTC, 16:00 CT = 22:00 UTC, 17:00 CT = 23:00 UTC.
 const THU_0815 = Date.UTC(2026, 11, 17, 14, 15, 0);
+const THU_0830 = Date.UTC(2026, 11, 17, 14, 30, 0);
+const THU_1000 = Date.UTC(2026, 11, 17, 16, 0, 0);
+const THU_1600 = Date.UTC(2026, 11, 17, 22, 0, 0);
+const THU_1700 = Date.UTC(2026, 11, 17, 23, 0, 0);
 
-test('getRthSession resolves 08:30-16:00 CT, premarket freeze, weekends and next reset', () => {
-  const beforeOpen = getRthSession(THU_0830 - 60_000);
-  assert.equal(beforeOpen.sessionDate, '2026-12-16');
-  assert.equal(beforeOpen.phase, 'frozen');
-  assert.equal(beforeOpen.sessionStartMs, Date.UTC(2026, 11, 16, 14, 30, 0));
-  assert.equal(beforeOpen.sessionEndMs, Date.UTC(2026, 11, 16, 22, 0, 0));
-  assert.equal(beforeOpen.nextResetMs, THU_0830);
+test('getMarketSessionContext resolves RTH 08:30-16:00, evening 17:00-08:30, breaks and weekends', () => {
+  const thuOpen = getMarketSessionContext(THU_0830);
+  assert.equal(thuOpen.active?.kind, 'rth');
+  assert.equal(thuOpen.active?.sessionDate, '2026-12-17');
+  assert.equal(thuOpen.active?.sessionStartMs, THU_0830);
+  assert.equal(thuOpen.active?.sessionEndMs, THU_1600);
+  assert.equal(thuOpen.previous?.kind, 'evening');
+  assert.equal(thuOpen.previous?.sessionDate, '2026-12-16');
+  assert.equal(thuOpen.previous?.sessionStartMs, Date.UTC(2026, 11, 16, 23, 0, 0));
+  assert.equal(thuOpen.previous?.sessionEndMs, THU_0830);
+  assert.equal(thuOpen.nextBoundaryMs, THU_1600);
 
-  const open = getRthSession(THU_0830);
-  assert.equal(open.sessionDate, '2026-12-17');
-  assert.equal(open.phase, 'accumulating');
-  assert.equal(open.sessionStartMs, THU_0830);
-  assert.equal(open.sessionEndMs, THU_1600);
-  assert.equal(open.nextResetMs, Date.UTC(2026, 11, 18, 14, 30, 0));
-  assert.equal(getNextRthBoundary(THU_0830), THU_1600);
+  // Thursday 08:29 still belongs to Wednesday's evening session.
+  const preOpen = getMarketSessionContext(THU_0830 - 60_000);
+  assert.equal(preOpen.active?.kind, 'evening');
+  assert.equal(preOpen.active?.sessionDate, '2026-12-16');
+  assert.equal(preOpen.active?.sessionEndMs, THU_0830);
+  assert.equal(preOpen.previous?.kind, 'rth');
+  assert.equal(preOpen.previous?.sessionDate, '2026-12-16');
+  assert.equal(preOpen.nextBoundaryMs, THU_0830);
 
-  const atClose = getRthSession(THU_1600);
-  assert.equal(atClose.sessionDate, '2026-12-17');
-  assert.equal(atClose.phase, 'frozen');
-  assert.equal(getNextRthBoundary(THU_1600), Date.UTC(2026, 11, 18, 14, 30, 0));
+  // Thursday 16:00 closes RTH; 17:00 starts the evening session.
+  const atClose = getMarketSessionContext(THU_1600);
+  assert.equal(atClose.active, null);
+  assert.equal(atClose.previous?.kind, 'rth');
+  assert.equal(atClose.previous?.sessionDate, '2026-12-17');
+  assert.equal(atClose.nextBoundaryMs, THU_1700);
 
-  // Friday after 16:00 CT -> stays frozen through weekend, resets Monday 08:30 CT.
-  const fridayEvening = Date.UTC(2026, 11, 18, 23, 0, 0);
-  const saturday = Date.UTC(2026, 11, 19, 16, 0, 0);
-  const mondayEarly = Date.UTC(2026, 11, 21, 9, 0, 0);
-  const mondayOpen = Date.UTC(2026, 11, 21, 14, 30, 0);
-  const mondayReset = Date.UTC(2026, 11, 21, 14, 30, 0);
-  for (const ts of [fridayEvening, saturday, mondayEarly]) {
-    const s = getRthSession(ts);
-    assert.equal(s.sessionDate, '2026-12-18');
-    assert.equal(s.phase, 'frozen');
-    assert.equal(s.nextResetMs, mondayReset);
-  }
-  const monday = getRthSession(mondayOpen);
-  assert.equal(monday.sessionDate, '2026-12-21');
-  assert.equal(monday.phase, 'accumulating');
-  assert.equal(monday.sessionStartMs, mondayOpen);
+  const evening = getMarketSessionContext(THU_1700);
+  assert.equal(evening.active?.kind, 'evening');
+  assert.equal(evening.active?.sessionDate, '2026-12-17');
+  assert.equal(evening.active?.sessionStartMs, THU_1700);
+  assert.equal(evening.active?.sessionEndMs, Date.UTC(2026, 11, 18, 14, 30, 0));
+  assert.equal(evening.previous?.kind, 'rth');
+  assert.equal(evening.previous?.sessionDate, '2026-12-17');
+  assert.equal(evening.nextBoundaryMs, Date.UTC(2026, 11, 18, 14, 30, 0));
 
-  // DST: Wednesday 2026-07-15 08:30 CDT = 13:30 UTC, 16:00 CDT = 21:00 UTC.
-  const summerOpen = Date.UTC(2026, 6, 15, 13, 30, 0);
-  const summer = getRthSession(summerOpen);
-  assert.equal(summer.sessionDate, '2026-07-15');
-  assert.equal(summer.phase, 'accumulating');
-  assert.equal(summer.sessionStartMs, summerOpen);
-  assert.equal(summer.sessionEndMs, Date.UTC(2026, 6, 15, 21, 0, 0));
-  assert.equal(
-    ctWallTimeToEpochMs(2026, 12, 17, 8, 30),
-    THU_0830,
+  // Friday RTH, then weekend closed until Sunday 17:00 CT.
+  const friOpen = getMarketSessionContext(Date.UTC(2026, 11, 18, 14, 30, 0));
+  assert.equal(friOpen.active?.kind, 'rth');
+  assert.equal(friOpen.previous?.kind, 'evening');
+  assert.equal(friOpen.previous?.sessionDate, '2026-12-17');
+  const friClose = getMarketSessionContext(Date.UTC(2026, 11, 18, 22, 0, 0));
+  assert.equal(friClose.active, null);
+  assert.equal(friClose.previous?.kind, 'rth');
+  assert.equal(friClose.previous?.sessionDate, '2026-12-18');
+  assert.equal(friClose.nextBoundaryMs, Date.UTC(2026, 11, 20, 23, 0, 0));
+
+  const saturday = getMarketSessionContext(Date.UTC(2026, 11, 19, 18, 0, 0));
+  assert.equal(saturday.active, null);
+  assert.equal(saturday.previous?.kind, 'rth');
+  assert.equal(saturday.previous?.sessionDate, '2026-12-18');
+  assert.equal(saturday.nextBoundaryMs, Date.UTC(2026, 11, 20, 23, 0, 0));
+
+  const sunBefore = getMarketSessionContext(Date.UTC(2026, 11, 20, 22, 0, 0)); // Sun 16:00 CT
+  assert.equal(sunBefore.active, null);
+  assert.equal(sunBefore.previous?.sessionDate, '2026-12-18');
+  assert.equal(sunBefore.nextBoundaryMs, Date.UTC(2026, 11, 20, 23, 0, 0));
+
+  const sundayEvening = getMarketSessionContext(Date.UTC(2026, 11, 20, 23, 0, 0));
+  assert.equal(sundayEvening.active?.kind, 'evening');
+  assert.equal(sundayEvening.active?.sessionDate, '2026-12-20');
+  assert.equal(sundayEvening.active?.sessionEndMs, Date.UTC(2026, 11, 21, 14, 30, 0));
+  assert.equal(sundayEvening.previous?.kind, 'rth');
+  assert.equal(sundayEvening.previous?.sessionDate, '2026-12-18');
+  assert.equal(sundayEvening.nextBoundaryMs, Date.UTC(2026, 11, 21, 14, 30, 0));
+
+  const mondayOpen = getMarketSessionContext(Date.UTC(2026, 11, 21, 14, 30, 0));
+  assert.equal(mondayOpen.active?.kind, 'rth');
+  assert.equal(mondayOpen.active?.sessionDate, '2026-12-21');
+  assert.equal(mondayOpen.previous?.kind, 'evening');
+  assert.equal(mondayOpen.previous?.sessionDate, '2026-12-20');
+
+  // DST: Wed 2026-07-15 CDT (UTC-5): RTH 13:30-21:00 UTC; evening 22:00-13:30 UTC.
+  const summer = getMarketSessionContext(Date.UTC(2026, 6, 15, 13, 30, 0));
+  assert.equal(summer.active?.kind, 'rth');
+  assert.equal(summer.active?.sessionStartMs, Date.UTC(2026, 6, 15, 13, 30, 0));
+  assert.equal(summer.active?.sessionEndMs, Date.UTC(2026, 6, 15, 21, 0, 0));
+  const summerEvening = getMarketSessionContext(Date.UTC(2026, 6, 15, 22, 0, 0));
+  assert.equal(summerEvening.active?.kind, 'evening');
+  assert.equal(summerEvening.active?.sessionEndMs, Date.UTC(2026, 6, 16, 13, 30, 0));
+  assert.equal(ctWallTimeToEpochMs(2026, 12, 17, 8, 30), THU_0830);
+});
+
+test('listProfileSessionsBetween enumerates chronological RTH/evening sessions in a history window', () => {
+  const from = Date.UTC(2026, 11, 16, 14, 0, 0); // Wed 08:00 CT
+  const to = Date.UTC(2026, 11, 17, 15, 0, 0); // Thu 09:00 CT
+  const sessions = listProfileSessionsBetween(from, to);
+  assert.deepEqual(
+    sessions.map((s) => `${s.kind}:${s.sessionDate}`),
+    [
+      'evening:2026-12-15',
+      'rth:2026-12-16',
+      'evening:2026-12-16',
+      'rth:2026-12-17',
+    ],
   );
+  assert.equal(sessions[0].sessionStartMs, Date.UTC(2026, 11, 15, 23, 0, 0));
+  assert.equal(sessions[0].sessionEndMs, Date.UTC(2026, 11, 16, 14, 30, 0));
+  assert.equal(sessions[1].sessionStartMs, Date.UTC(2026, 11, 16, 14, 30, 0));
+  assert.equal(sessions[2].sessionStartMs, Date.UTC(2026, 11, 16, 23, 0, 0));
+  assert.equal(sessions[2].sessionEndMs, Date.UTC(2026, 11, 17, 14, 30, 0));
+
+  // Weekend window: Friday RTH -> next session Sunday evening (no Friday evening).
+  const weekend = listProfileSessionsBetween(
+    Date.UTC(2026, 11, 18, 22, 30, 0), // Friday 16:30 CT
+    Date.UTC(2026, 11, 20, 23, 30, 0), // Sunday 17:30 CT
+  );
+  assert.deepEqual(
+    weekend.map((s) => `${s.kind}:${s.sessionDate}`),
+    ['evening:2026-12-20'],
+  );
+  assert.deepEqual(listProfileSessionsBetween(to, from), []);
 });
 
 test('calculateValueArea handles single price, POC tie-break, 70% expansion and zero-volume gaps', () => {
@@ -165,10 +230,11 @@ test('calculateValueArea handles single price, POC tie-break, 70% expansion and 
   assert.equal(calculateValueArea(new Map(), TICK), null);
 });
 
-test('engine accumulates live RTH trades dynamically and ignores off-session ticks', () => {
+test('engine accumulates active RTH trades, archives on 16:00, and starts evening fresh at 17:00', () => {
   let now = THU_1000;
   const engine = new VolumeProfileEngine({ tickSize: TICK, now: () => now });
   assert.equal(engine.getSnapshot().phase, 'empty');
+  assert.equal(engine.getSnapshot().sessionKind, 'rth');
   assert.equal(engine.getSnapshot().vpoc, null);
 
   // Float artifacts merge on the same tick.
@@ -184,6 +250,7 @@ test('engine accumulates live RTH trades dynamically and ignores off-session tic
   assert.equal(snapshot.phase, 'accumulating');
   assert.equal(snapshot.complete, false);
   assert.equal(snapshot.source, 'live');
+  assert.equal(snapshot.sessionKind, 'rth');
   assert.equal(snapshot.sessionDate, '2026-12-17');
   assert.deepEqual(engine.getLevels(), [
     { price: 7000.25, volume: 5 },
@@ -203,22 +270,58 @@ test('engine accumulates live RTH trades dynamically and ignores off-session tic
   assert.equal(engine.getTotalVolume(), beforeTotal);
   assert.equal(engine.getLevels().length, beforeCount);
 
-  // After 16:00 the current session freezes; even an in-window timestamp is ignored live.
+  // At 16:00 RTH closes: active profile clears and final levels become previous.
   now = THU_1600;
-  const frozen = engine.addTrade(7050, 50, THU_1600 - 1000);
-  assert.equal(frozen.added, false);
+  const closed = engine.addTrade(7050, 50, THU_1600 - 1000);
+  assert.equal(closed.added, false);
   snapshot = engine.getSnapshot();
-  assert.equal(snapshot.phase, 'frozen');
-  assert.equal(snapshot.vpoc, 7000.25);
-  assert.equal(snapshot.totalVolume, beforeTotal);
+  assert.equal(snapshot.phase, 'between');
+  assert.equal(snapshot.vpoc, null);
+  assert.equal(snapshot.totalVolume, 0);
+  const previous = engine.getPreviousValueArea();
+  assert.equal(previous?.sessionKind, 'rth');
+  assert.equal(previous?.sessionDate, '2026-12-17');
+  assert.equal(previous?.vpoc, 7000.25);
+  assert.equal(previous?.vah, 7000.75);
+  assert.equal(previous?.val, 7000.25);
+  assert.equal(previous?.totalVolume, beforeTotal);
+
+  // At 17:00 evening starts fresh; previous RTH remains displayed.
+  now = THU_1700;
+  assert.equal(engine.advanceClock(now), true);
+  snapshot = engine.getSnapshot();
+  assert.equal(snapshot.phase, 'empty');
+  assert.equal(snapshot.sessionKind, 'evening');
+  assert.equal(snapshot.sessionDate, '2026-12-17');
+  assert.equal(snapshot.vpoc, null);
+  assert.equal(engine.getPreviousValueArea()?.sessionKind, 'rth');
+  assert.equal(engine.getPreviousValueArea()?.sessionDate, '2026-12-17');
+
+  const eveningTrade = engine.addTrade(7005, 2, THU_1700 + 1000);
+  assert.equal(eveningTrade.added, true);
+  snapshot = engine.getSnapshot();
+  assert.equal(snapshot.phase, 'accumulating');
+  assert.equal(snapshot.vpoc, 7005);
+  assert.equal(snapshot.sessionKind, 'evening');
+
+  // Evening session spans midnight; Friday early still belongs to Thursday evening.
+  now = Date.UTC(2026, 11, 18, 8, 0, 0); // Friday 02:00 CT
+  const overnight = engine.addTrade(7006, 5, now);
+  assert.equal(overnight.added, true);
+  snapshot = engine.getSnapshot();
+  assert.equal(snapshot.sessionKind, 'evening');
+  assert.equal(snapshot.sessionDate, '2026-12-17');
+  assert.equal(snapshot.vpoc, 7006);
 });
 
-test('engine seeds frozen sessions, auto-resets on the next 08:30 trade, and clears on timer advance', () => {
-  let now = THU_0815; // Premarket Thursday -> Wednesday RTH frozen session.
+test('engine seeds active and previous sessions, resets at 08:30 and archives the evening profile', () => {
+  let now = THU_0815; // Thursday pre-open: Wednesday evening session active.
   const engine = new VolumeProfileEngine({ tickSize: TICK, now: () => now });
-  const session = getRthSession(now);
-  assert.equal(session.sessionDate, '2026-12-16');
-  assert.equal(session.phase, 'frozen');
+  const context = getMarketSessionContext(now);
+  assert.equal(context.active?.kind, 'evening');
+  assert.equal(context.active?.sessionDate, '2026-12-16');
+  assert.equal(context.previous?.kind, 'rth');
+  assert.equal(context.previous?.sessionDate, '2026-12-16');
 
   engine.seed({
     levels: [
@@ -227,33 +330,77 @@ test('engine seeds frozen sessions, auto-resets on the next 08:30 trade, and cle
       { price: 7002, volume: 5 },
     ],
     nowMs: now,
-    session,
     complete: true,
     source: 'rithmic-profile',
-    coverageStartMs: session.sessionStartMs,
+    coverageStartMs: context.active!.sessionStartMs,
+  });
+  engine.seedPrevious({
+    levels: [
+      { price: 7040, volume: 10 },
+      { price: 7050, volume: 30 },
+    ],
+    session: context.previous!,
+    complete: true,
+    source: 'rithmic-profile',
+    nowMs: now,
   });
   let snapshot = engine.getSnapshot();
-  assert.equal(snapshot.phase, 'frozen');
+  assert.equal(snapshot.phase, 'accumulating');
+  assert.equal(snapshot.sessionKind, 'evening');
+  assert.equal(snapshot.sessionDate, '2026-12-16');
   assert.equal(snapshot.vpoc, 7001);
-  assert.equal(snapshot.complete, true);
-  assert.equal(snapshot.source, 'rithmic-profile');
-  assert.equal(snapshot.coverageStartMs, session.sessionStartMs);
+  assert.equal(snapshot.coverageStartMs, context.active!.sessionStartMs);
+  let previous = engine.getPreviousValueArea();
+  assert.equal(previous?.sessionKind, 'rth');
+  assert.equal(previous?.sessionDate, '2026-12-16');
+  assert.equal(previous?.vpoc, 7050);
+  assert.equal(previous?.vah, 7050);
+  assert.equal(previous?.val, 7050);
+  assert.equal(previous?.totalVolume, 40);
 
-  // Premarket live print does not alter the frozen RTH profile.
+  // Both seeded sessions are exposed for per-session chart overlays.
+  let profiles = engine.getSessionProfiles();
+  assert.equal(profiles.length, 2);
+  assert.equal(profiles[0].sessionKind, 'rth');
+  assert.equal(profiles[0].previous, true);
+  assert.equal(profiles[0].active, false);
+  assert.equal(profiles[0].levels.length, 2);
+  assert.equal(profiles[0].vpoc, 7050);
+  assert.equal(profiles[1].sessionKind, 'evening');
+  assert.equal(profiles[1].active, true);
+  assert.equal(profiles[1].previous, false);
+  assert.equal(profiles[1].levels.length, 3);
+
+  // Live print before 08:30 still belongs to the evening session.
   now = THU_0815 + 1000;
-  assert.equal(engine.addTrade(7050, 100, now).added, false);
-  assert.equal(engine.getSnapshot().totalVolume, 40);
+  assert.equal(engine.addTrade(7003, 30, now).added, true);
+  assert.equal(engine.getSnapshot().vpoc, 7003);
 
-  // At 08:30 a reset clears everything, even before any trade.
+  // At 08:30 the evening profile becomes previous; current RTH resets empty even without a trade.
   now = THU_0830;
   assert.equal(engine.advanceClock(now), true);
   snapshot = engine.getSnapshot();
   assert.equal(snapshot.phase, 'empty');
+  assert.equal(snapshot.sessionKind, 'rth');
+  assert.equal(snapshot.sessionDate, '2026-12-17');
   assert.equal(snapshot.vpoc, null);
   assert.equal(snapshot.totalVolume, 0);
-  assert.equal(snapshot.sessionDate, '2026-12-17');
+  previous = engine.getPreviousValueArea();
+  assert.equal(previous?.sessionKind, 'evening');
+  assert.equal(previous?.sessionDate, '2026-12-16');
+  assert.equal(previous?.vpoc, 7003);
+  assert.equal(previous?.totalVolume, 70);
 
-  // First trade of the new session starts a fresh profile.
+  // Archived evening keeps its histogram levels and developing VPOC path; active RTH empty yet.
+  profiles = engine.getSessionProfiles();
+  assert.equal(profiles.length, 2);
+  assert.equal(profiles[1].sessionKind, 'evening');
+  assert.equal(profiles[1].previous, true);
+  assert.equal(profiles[1].active, false);
+  assert.equal(profiles[1].vpoc, 7003);
+  assert.equal(profiles[1].levels.length, 4);
+
+  // First RTH trade starts a fresh profile.
   const added = engine.addTrade(7010, 3, THU_0830 + 500);
   assert.equal(added.added, true);
   assert.equal(added.sessionChanged, false);
@@ -277,7 +424,7 @@ test('engine seeds frozen sessions, auto-resets on the next 08:30 trade, and cle
   assert.equal(snapshot.totalVolume, 4);
 });
 
-test('engine keeps Friday frozen through the weekend and resets Monday 08:30', () => {
+test('engine archives Friday RTH at 16:00 and keeps previous through the weekend until Sunday evening', () => {
   let now = Date.UTC(2026, 11, 18, 21, 0, 0); // Friday 15:00 CT
   const engine = new VolumeProfileEngine({ tickSize: TICK, now: () => now });
   engine.seed({
@@ -290,27 +437,55 @@ test('engine keeps Friday frozen through the weekend and resets Monday 08:30', (
     source: 'rithmic-profile',
   });
   assert.equal(engine.getSnapshot().sessionDate, '2026-12-18');
+  assert.equal(engine.getSnapshot().sessionKind, 'rth');
 
-  now = Date.UTC(2026, 11, 18, 23, 0, 0); // Friday 17:00 CT frozen
+  now = Date.UTC(2026, 11, 18, 22, 0, 0); // Friday 16:00 CT
   assert.equal(engine.advanceClock(now), true);
-  assert.equal(engine.getSnapshot().phase, 'frozen');
-  assert.equal(engine.getSnapshot().vpoc, 7001);
+  assert.equal(engine.getSnapshot().phase, 'between');
+  assert.equal(engine.getSnapshot().vpoc, null);
+  let previous = engine.getPreviousValueArea();
+  assert.equal(previous?.sessionKind, 'rth');
+  assert.equal(previous?.sessionDate, '2026-12-18');
+  assert.equal(previous?.vpoc, 7001);
+  assert.equal(previous?.vah, 7001);
+  assert.equal(previous?.val, 7000);
+
+  now = Date.UTC(2026, 11, 18, 23, 0, 0); // Friday 17:00 CT: no Friday evening session
+  assert.equal(engine.advanceClock(now), false);
+  assert.equal(engine.getSnapshot().phase, 'between');
 
   now = Date.UTC(2026, 11, 19, 16, 0, 0); // Saturday
   assert.equal(engine.advanceClock(now), false);
-  assert.equal(engine.getSnapshot().vpoc, 7001);
+  assert.equal(engine.getPreviousValueArea()?.vpoc, 7001);
 
-  now = Date.UTC(2026, 11, 21, 14, 29, 0); // Monday premarket
+  now = Date.UTC(2026, 11, 20, 22, 59, 0); // Sunday 16:59 CT
   assert.equal(engine.advanceClock(now), false);
-  assert.equal(engine.getSnapshot().vpoc, 7001);
-  assert.equal(engine.getSnapshot().phase, 'frozen');
+  assert.equal(engine.getPreviousValueArea()?.vpoc, 7001);
+
+  now = Date.UTC(2026, 11, 20, 23, 0, 0); // Sunday 17:00 CT
+  assert.equal(engine.advanceClock(now), true);
+  let snapshot = engine.getSnapshot();
+  assert.equal(snapshot.phase, 'empty');
+  assert.equal(snapshot.sessionKind, 'evening');
+  assert.equal(snapshot.sessionDate, '2026-12-20');
+  assert.equal(snapshot.vpoc, null);
+  assert.equal(engine.getPreviousValueArea()?.sessionDate, '2026-12-18');
+
+  now = Date.UTC(2026, 11, 20, 23, 5, 0); // Sunday 17:05 CT
+  assert.equal(engine.addTrade(7020, 4, now).added, true);
+  assert.equal(engine.getSnapshot().vpoc, 7020);
+  assert.equal(engine.getPreviousValueArea()?.sessionDate, '2026-12-18');
 
   now = Date.UTC(2026, 11, 21, 14, 30, 0); // Monday 08:30 CT
   assert.equal(engine.advanceClock(now), true);
-  const snapshot = engine.getSnapshot();
+  snapshot = engine.getSnapshot();
+  assert.equal(snapshot.sessionKind, 'rth');
   assert.equal(snapshot.sessionDate, '2026-12-21');
   assert.equal(snapshot.phase, 'empty');
-  assert.equal(snapshot.vpoc, null);
+  previous = engine.getPreviousValueArea();
+  assert.equal(previous?.sessionKind, 'evening');
+  assert.equal(previous?.sessionDate, '2026-12-20');
+  assert.equal(previous?.vpoc, 7020);
 });
 
 test('engine tracks developing VPOC step transitions from live trades and clears on reset', () => {
@@ -339,17 +514,20 @@ test('engine tracks developing VPOC step transitions from live trades and clears
   history.push({ timeMs: 1, price: 1 });
   assert.equal(engine.getSnapshot().vpocHistory.length, 3);
 
-  // New session reset clears the developing path; first trade starts a fresh step.
-  now = Date.UTC(2026, 11, 18, 14, 30, 0); // Friday 08:30 CT
+  // Session end clears the developing path; new evening starts a fresh step.
+  now = THU_1600;
   assert.equal(engine.advanceClock(now), true);
   assert.deepEqual(engine.getSnapshot().vpocHistory, []);
+  now = THU_1700;
+  assert.equal(engine.advanceClock(now), true);
   engine.addTrade(7020, 1, now + 500);
   assert.deepEqual(engine.getSnapshot().vpocHistory, [{ timeMs: now + 500, price: 7020 }]);
 });
 
 test('engine reconstructs developing VPOC from chronological seed buckets', () => {
   const now = THU_1000;
-  const session = getRthSession(now);
+  const session = getMarketSessionContext(now).active!;
+  assert.equal(session.kind, 'rth');
   const startSec = Math.floor(THU_0830 / 1000);
   const engine = new VolumeProfileEngine({ tickSize: TICK, now: () => now });
   engine.seed({
@@ -382,18 +560,16 @@ test('engine reconstructs developing VPOC from chronological seed buckets', () =
   ]);
 
   // A seed with no buckets still yields one fallback point at the session close.
-  const frozenNow = THU_0815;
-  const frozen = new VolumeProfileEngine({ tickSize: TICK, now: () => frozenNow });
-  const frozenSession = getRthSession(frozenNow);
-  frozen.seed({
-    session: frozenSession,
-    nowMs: frozenNow,
+  const closed = new VolumeProfileEngine({ tickSize: TICK, now: () => THU_1600 });
+  closed.seed({
+    session,
+    nowMs: THU_1600,
     complete: true,
     source: 'rithmic-profile',
     levels: [{ price: 7001, volume: 20 }],
   });
-  assert.deepEqual(frozen.getSnapshot().vpocHistory, [
-    { timeMs: frozenSession.sessionEndMs - 1000, price: 7001 },
+  assert.deepEqual(closed.getSnapshot().vpocHistory, [
+    { timeMs: THU_1600 - 1000, price: 7001 },
   ]);
 });
 

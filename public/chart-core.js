@@ -151,6 +151,26 @@ export function buildQuoteView({ lastTrade, quote, instrument, firstOpen, lastBa
  * range are omitted; overlapping labels are nudged apart; identical VAH/VAL
  * prices merge into one combined label.
  */
+function layoutLabelEntries(entries, height, minGap, margin) {
+  if (entries.length === 0) return [];
+  entries.sort((a, b) => a.y - b.y);
+  for (let i = 0; i < entries.length; i += 1) {
+    if (entries[i].y < margin) entries[i].y = margin;
+    if (i > 0 && entries[i].y - entries[i - 1].y < minGap) {
+      entries[i].y = entries[i - 1].y + minGap;
+    }
+  }
+  const overflow = entries[entries.length - 1].y - (height - margin);
+  if (overflow > 0) {
+    for (const entry of entries) entry.y -= overflow;
+  }
+  if (entries[0].y < margin) {
+    const lift = margin - entries[0].y;
+    for (const entry of entries) entry.y += lift;
+  }
+  return entries.map((entry) => ({ ...entry, y: Math.round(entry.y * 10) / 10 }));
+}
+
 export function planValueAreaLabels({
   vah,
   val,
@@ -204,18 +224,111 @@ export function planValueAreaLabels({
       text: `VAL ${formatPriceValue(val, precision)}${suffix}`,
     });
   }
-  entries.sort((a, b) => a.y - b.y);
-  for (let i = 1; i < entries.length; i += 1) {
-    if (entries[i].y - entries[i - 1].y < minGap) {
-      entries[i].y = entries[i - 1].y + minGap;
+  return layoutLabelEntries(entries, height, minGap, margin);
+}
+
+/**
+ * Plan current VAH/VAL labels plus prior-session VPOC/VAH/VAL labels in one
+ * collision-free right-edge stack.
+ */
+export function planValueAreaOverlayLabels({
+  vah,
+  val,
+  yVah,
+  yVal,
+  previous = null,
+  yPrevious = null,
+  height,
+  precision = 2,
+  minGap = 14,
+  margin = 4,
+  partial = false,
+}) {
+  const inside = (price, y) =>
+    price !== null &&
+    price !== undefined &&
+    Number.isFinite(Number(price)) &&
+    y !== null &&
+    y !== undefined &&
+    Number.isFinite(Number(y)) &&
+    y >= margin &&
+    y <= height - margin;
+
+  const entries = [];
+  const suffix = partial ? '*' : '';
+  const showVah = inside(vah, yVah);
+  const showVal = inside(val, yVal);
+  if (showVah && showVal && Number(vah) === Number(val)) {
+    entries.push({
+      kind: 'both',
+      price: Number(vah),
+      y: (Number(yVah) + Number(yVal)) / 2,
+      text: `VAH/VAL ${formatPriceValue(vah, precision)}${suffix}`,
+    });
+  } else {
+    if (showVah) {
+      entries.push({
+        kind: 'vah',
+        price: Number(vah),
+        y: Number(yVah),
+        text: `VAH ${formatPriceValue(vah, precision)}${suffix}`,
+      });
+    }
+    if (showVal) {
+      entries.push({
+        kind: 'val',
+        price: Number(val),
+        y: Number(yVal),
+        text: `VAL ${formatPriceValue(val, precision)}${suffix}`,
+      });
     }
   }
-  const last = entries[entries.length - 1];
-  const overflow = last.y - (height - margin);
-  if (overflow > 0) {
-    for (const entry of entries) entry.y -= overflow;
+
+  if (previous && typeof previous === 'object' && yPrevious && typeof yPrevious === 'object') {
+    const prevSuffix = previous.complete === false ? '*' : '';
+    const pVpoc = previous.vpoc;
+    const pVah = previous.vah;
+    const pVal = previous.val;
+    const yVpoc = yPrevious.vpoc;
+    const yPrevVah = yPrevious.vah;
+    const yPrevVal = yPrevious.val;
+    if (inside(pVpoc, yVpoc)) {
+      entries.push({
+        kind: 'prev-vpoc',
+        price: Number(pVpoc),
+        y: Number(yVpoc),
+        text: `prev VPOC ${formatPriceValue(pVpoc, precision)}${prevSuffix}`,
+      });
+    }
+    const showPrevVah = inside(pVah, yPrevVah);
+    const showPrevVal = inside(pVal, yPrevVal);
+    if (showPrevVah && showPrevVal && Number(pVah) === Number(pVal)) {
+      entries.push({
+        kind: 'prev-both',
+        price: Number(pVah),
+        y: (Number(yPrevVah) + Number(yPrevVal)) / 2,
+        text: `prev VAH/VAL ${formatPriceValue(pVah, precision)}${prevSuffix}`,
+      });
+    } else {
+      if (showPrevVah) {
+        entries.push({
+          kind: 'prev-vah',
+          price: Number(pVah),
+          y: Number(yPrevVah),
+          text: `prev VAH ${formatPriceValue(pVah, precision)}${prevSuffix}`,
+        });
+      }
+      if (showPrevVal) {
+        entries.push({
+          kind: 'prev-val',
+          price: Number(pVal),
+          y: Number(yPrevVal),
+          text: `prev VAL ${formatPriceValue(pVal, precision)}${prevSuffix}`,
+        });
+      }
+    }
   }
-  return entries.map((entry) => ({ ...entry, y: Math.round(entry.y * 10) / 10 }));
+  return layoutLabelEntries(entries, height, minGap, margin);
 }
 
 /**
@@ -309,7 +422,9 @@ export function planVpocExtension({
 export function describeValueArea(valueArea) {
   if (!valueArea || typeof valueArea !== 'object') return '';
   const parts = [];
-  if (valueArea.sessionDate) parts.push(`RTH ${valueArea.sessionDate}`);
+  const kindLabel =
+    valueArea.sessionKind === 'evening' ? 'Evening' : valueArea.sessionKind === 'rth' ? 'RTH' : 'RTH';
+  if (valueArea.sessionDate) parts.push(`${kindLabel} ${valueArea.sessionDate}`);
   if (
     Number.isFinite(Number(valueArea.sessionStartMs)) &&
     Number.isFinite(Number(valueArea.sessionEndMs))
@@ -319,13 +434,36 @@ export function describeValueArea(valueArea) {
     );
   }
   const phaseLabel =
-    valueArea.phase === 'frozen'
-      ? 'frozen'
+    valueArea.phase === 'between'
+      ? 'between sessions'
       : valueArea.phase === 'accumulating'
         ? 'accumulating'
-        : 'waiting for RTH trades';
+        : valueArea.phase === 'frozen'
+          ? 'frozen'
+          : 'waiting for trades';
   parts.push(phaseLabel);
-  if (!valueArea.complete) parts.push('partial session');
+  if (!valueArea.complete && valueArea.phase !== 'between' && valueArea.phase !== 'empty') {
+    parts.push('partial session');
+  }
+  if (valueArea.source) parts.push(`source: ${valueArea.source}`);
+  return parts.join(' · ');
+}
+
+export function describePreviousValueArea(valueArea) {
+  if (!valueArea || typeof valueArea !== 'object') return '';
+  const kindLabel = valueArea.sessionKind === 'evening' ? 'Prior evening' : 'Prior RTH';
+  const parts = [];
+  if (valueArea.sessionDate) parts.push(`${kindLabel} ${valueArea.sessionDate}`);
+  else parts.push(kindLabel);
+  if (
+    Number.isFinite(Number(valueArea.sessionStartMs)) &&
+    Number.isFinite(Number(valueArea.sessionEndMs))
+  ) {
+    parts.push(
+      `${formatCT(Number(valueArea.sessionStartMs) / 1000, false)}–${formatCT(Number(valueArea.sessionEndMs) / 1000, false)} CT`,
+    );
+  }
+  if (valueArea.complete === false) parts.push('partial session');
   if (valueArea.source) parts.push(`source: ${valueArea.source}`);
   return parts.join(' · ');
 }

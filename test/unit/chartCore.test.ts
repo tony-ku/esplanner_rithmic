@@ -4,6 +4,7 @@ import {
   buildQuoteView,
   buildVpocStepSeries,
   computeChange,
+  describePreviousValueArea,
   describeValueArea,
   formatCT,
   formatPercent,
@@ -12,6 +13,7 @@ import {
   formatVolume,
   mapStatus,
   planValueAreaLabels,
+  planValueAreaOverlayLabels,
   planVpocExtension,
   sessionForEpoch,
 } from '../../public/chart-core.js';
@@ -126,6 +128,55 @@ test('planValueAreaLabels emits labels only, merges equal VAH/VAL and avoids ove
   assert.deepEqual(planValueAreaLabels({ vah: null, val: null, yVah: null, yVal: null, height: 400 }), []);
 });
 
+test('planValueAreaOverlayLabels combines current VAH/VAL with previous VPOC/VAH/VAL and avoids collisions', () => {
+  const labels = planValueAreaOverlayLabels({
+    vah: 7115,
+    val: 7108,
+    yVah: 100,
+    yVal: 260,
+    previous: { vpoc: 7110, vah: 7114, val: 7105, complete: true },
+    yPrevious: { vpoc: 180, vah: 104, val: 280 },
+    height: 400,
+    precision: 2,
+  });
+  assert.deepEqual(labels.map((l) => l.text), [
+    'VAH 7115.00',
+    'prev VAH 7114.00',
+    'prev VPOC 7110.00',
+    'VAL 7108.00',
+    'prev VAL 7105.00',
+  ]);
+  assert.ok(labels[1].y - labels[0].y >= 14 - 0.11);
+  assert.ok(labels[2].y - labels[1].y >= 14 - 0.11);
+
+  const mergedPrevious = planValueAreaOverlayLabels({
+    vah: null,
+    val: null,
+    yVah: null,
+    yVal: null,
+    previous: { vpoc: 7000, vah: 7001.5, val: 7001.5, complete: false },
+    yPrevious: { vpoc: 160, vah: 120, val: 122 },
+    height: 400,
+    precision: 2,
+  });
+  assert.deepEqual(mergedPrevious.map((l) => ({ kind: l.kind, text: l.text })), [
+    { kind: 'prev-both', text: 'prev VAH/VAL 7001.50*' },
+    { kind: 'prev-vpoc', text: 'prev VPOC 7000.00*' },
+  ]);
+
+  const hidden = planValueAreaOverlayLabels({
+    vah: null,
+    val: null,
+    yVah: null,
+    yVal: null,
+    previous: { vpoc: 7000, vah: 7010, val: 6990, complete: true },
+    yPrevious: { vpoc: 200, vah: null, val: 450 },
+    height: 400,
+    precision: 2,
+  });
+  assert.deepEqual(hidden.map((l) => l.text), ['prev VPOC 7000.00']);
+});
+
 test('buildVpocStepSeries carries VPOC forward in step data, collapses intra-bar changes and clips to session', () => {
   const sessionStart = Date.UTC(2026, 11, 17, 14, 30, 0);
   const sessionEnd = Date.UTC(2026, 11, 17, 22, 0, 0);
@@ -195,6 +246,37 @@ test('describeValueArea includes session, phase and completeness', () => {
   assert.match(text, /partial session/);
   assert.match(text, /rithmic-profile/);
   assert.equal(describeValueArea(null), '');
+
+  const evening = describeValueArea({
+    sessionKind: 'evening',
+    sessionDate: '2026-12-17',
+    sessionStartMs: Date.UTC(2026, 11, 17, 23, 0, 0),
+    sessionEndMs: Date.UTC(2026, 11, 18, 14, 30, 0),
+    phase: 'empty',
+    complete: false,
+    source: 'live',
+  });
+  assert.match(evening, /Evening 2026-12-17/);
+  assert.match(evening, /17:00–08:30 CT/);
+  assert.match(evening, /waiting for trades/);
+  assert.doesNotMatch(evening, /partial session/);
+
+  const between = describeValueArea({ phase: 'between', complete: false, source: 'live' });
+  assert.match(between, /between sessions/);
+
+  const previous = describePreviousValueArea({
+    sessionKind: 'rth',
+    sessionDate: '2026-12-16',
+    sessionStartMs: Date.UTC(2026, 11, 16, 14, 30, 0),
+    sessionEndMs: Date.UTC(2026, 11, 16, 22, 0, 0),
+    complete: false,
+    source: 'rithmic-profile+ticks',
+  });
+  assert.match(previous, /Prior RTH 2026-12-16/);
+  assert.match(previous, /08:30–16:00 CT/);
+  assert.match(previous, /partial session/);
+  assert.match(previous, /rithmic-profile\+ticks/);
+  assert.equal(describePreviousValueArea(null), '');
 });
 
 test('mapStatus covers all provider states and browser disconnect override', () => {

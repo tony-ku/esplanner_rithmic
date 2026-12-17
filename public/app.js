@@ -1,12 +1,13 @@
 import {
   buildQuoteView,
   buildVpocStepSeries,
+  describePreviousValueArea,
   describeValueArea,
   formatCT,
   formatPriceValue,
   formatVolume,
   mapStatus,
-  planValueAreaLabels,
+  planValueAreaOverlayLabels,
   planVpocExtension,
   sessionForEpoch,
 } from './chart-core.js';
@@ -35,6 +36,7 @@ const els = {
   chartEmptySub: document.getElementById('chart-empty-sub'),
   tooltip: document.getElementById('ohlc-tooltip'),
   staleBanner: document.getElementById('stale-banner'),
+  profileCanvas: document.getElementById('profile-canvas'),
   vaLabels: document.getElementById('va-labels'),
   lastBar: document.getElementById('last-bar'),
 };
@@ -67,12 +69,14 @@ const state = {
   sortedTimes: [],
   lastSnapshotSeq: 0,
   valueArea: null,
+  valueAreaLevels: [],
+  previousValueArea: null,
+  sessionProfiles: [],
 };
 
 let chart;
 let candleSeries;
 let volumeSeries;
-let vpocStepSeries = null;
 let lastVpocStepData = [];
 let lastPriceLine = null;
 let vpocLine = null;
@@ -128,18 +132,6 @@ function initChart() {
   });
   chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
 
-  // Developing VPOC: yellow step-function line tracing how the VPOC moved.
-  vpocStepSeries = chart.addLineSeries({
-    color: VPOC_COLOR,
-    lineWidth: 2,
-    lineType: LightweightCharts.LineType.WithSteps,
-    priceScaleId: 'right',
-    priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
-    lastValueVisible: false,
-    priceLineVisible: false,
-    crosshairMarkerVisible: false,
-  });
-
   chart.timeScale().subscribeVisibleLogicalRangeChange(() => scheduleValueAreaLabels());
 
   chart.subscribeCrosshairMove((param) => {
@@ -184,7 +176,6 @@ function applyInstrument() {
     : 0.01;
   const priceFormat = { type: 'price', precision, minMove: tickSize };
   candleSeries.applyOptions({ priceFormat });
-  vpocStepSeries?.applyOptions({ priceFormat });
   applyValueArea();
 }
 
@@ -419,22 +410,31 @@ function vpocStepDataEqual(a, b) {
   return true;
 }
 
+function activeSessionProfile() {
+  const profiles = Array.isArray(state.sessionProfiles) ? state.sessionProfiles : [];
+  return profiles.find((profile) => profile && profile.active) ?? null;
+}
+
 function applyVpocSteps() {
-  if (!vpocStepSeries) return;
+  const active = activeSessionProfile();
   const va = state.valueArea;
-  const data =
-    va && va.vpoc !== null && va.vpoc !== undefined
-      ? buildVpocStepSeries({
-          history: va.vpocHistory,
-          barTimes: state.sortedTimes,
-          barPeriodSec: state.barPeriod,
-          sessionStartMs: va.sessionStartMs,
-          sessionEndMs: va.sessionEndMs,
-        })
-      : [];
+  const source =
+    active && Array.isArray(active.vpocHistory)
+      ? active
+      : va && va.vpoc !== null && va.vpoc !== undefined
+        ? va
+        : null;
+  const data = source
+    ? buildVpocStepSeries({
+        history: source.vpocHistory,
+        barTimes: state.sortedTimes,
+        barPeriodSec: state.barPeriod,
+        sessionStartMs: source.sessionStartMs,
+        sessionEndMs: source.sessionEndMs,
+      })
+    : [];
   if (vpocStepDataEqual(data, lastVpocStepData)) return;
   lastVpocStepData = data;
-  vpocStepSeries.setData(data);
 }
 
 function scheduleValueAreaLabels() {
@@ -442,13 +442,15 @@ function scheduleValueAreaLabels() {
   valueAreaLabelRaf = window.requestAnimationFrame(() => {
     valueAreaLabelRaf = 0;
     updateValueAreaLabels();
+    drawProfileOverlay();
   });
 }
 
 function updateValueAreaLabels() {
   if (!els.vaLabels || !candleSeries) return;
   const va = state.valueArea;
-  if (!va) {
+  const previous = state.previousValueArea;
+  if (!va && !previous) {
     els.vaLabels.replaceChildren();
     return;
   }
@@ -461,7 +463,7 @@ function updateValueAreaLabels() {
 
   // Short current-VPOC extension from the latest developing-VPOC point to the
   // right price scale (the built-in price line only supplies the axis label).
-  if (lastVpocStepData.length > 0) {
+  if (va && lastVpocStepData.length > 0) {
     const lastStep = lastVpocStepData[lastVpocStepData.length - 1];
     const yVpoc = candleSeries.priceToCoordinate(Number(lastStep.value));
     const xStart = chart.timeScale().timeToCoordinate(lastStep.time);
@@ -482,34 +484,280 @@ function updateValueAreaLabels() {
     }
   }
 
-  const yVah =
-    va.vah !== null && va.vah !== undefined && Number.isFinite(Number(va.vah))
-      ? candleSeries.priceToCoordinate(Number(va.vah))
+  const currentPrice = (price) =>
+    price !== null && price !== undefined && Number.isFinite(Number(price))
+      ? candleSeries.priceToCoordinate(Number(price))
       : null;
-  const yVal =
-    va.val !== null && va.val !== undefined && Number.isFinite(Number(va.val))
-      ? candleSeries.priceToCoordinate(Number(va.val))
-      : null;
-  const layouts = planValueAreaLabels({
-    vah: va.vah,
-    val: va.val,
+  const yVah = va ? currentPrice(va.vah) : null;
+  const yVal = va ? currentPrice(va.val) : null;
+  const yPrevious = previous
+    ? {
+        vpoc: currentPrice(previous.vpoc),
+        vah: currentPrice(previous.vah),
+        val: currentPrice(previous.val),
+      }
+    : null;
+  const layouts = planValueAreaOverlayLabels({
+    vah: va?.vah ?? null,
+    val: va?.val ?? null,
     yVah,
     yVal,
+    previous,
+    yPrevious,
     height,
     precision,
-    partial: va.complete === false,
+    partial: va?.complete === false,
   });
-  const title = describeValueArea(va);
+  const currentTitle = describeValueArea(va);
+  const previousTitle = describePreviousValueArea(previous);
   for (const item of layouts) {
     const div = document.createElement('div');
     div.className = `va-label va-${item.kind}`;
     div.textContent = item.text;
     div.style.top = `${item.y}px`;
     div.style.right = `${Math.max(56, scaleWidth + 10)}px`;
+    const isPrevious = item.kind.startsWith('prev-');
+    const title = isPrevious ? previousTitle : currentTitle;
     if (title) div.title = title;
     nodes.push(div);
   }
   els.vaLabels.replaceChildren(...nodes);
+}
+
+function sessionBarRange(sessionStartMs, sessionEndMs) {
+  const startSec = Math.floor(Number(sessionStartMs) / 1000);
+  const endSec = Math.floor(Number(sessionEndMs) / 1000);
+  if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) return null;
+  const times = state.sortedTimes;
+  if (!Array.isArray(times) || times.length === 0) return null;
+  let lo = 0;
+  let hi = times.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] < startSec) lo = mid + 1;
+    else hi = mid;
+  }
+  let firstTime = null;
+  let lastTime = null;
+  for (let i = lo; i < times.length && times[i] < endSec; i += 1) {
+    if (firstTime === null) firstTime = times[i];
+    lastTime = times[i];
+  }
+  if (firstTime === null || lastTime === null) return null;
+  const firstX = chart.timeScale().timeToCoordinate(firstTime);
+  const lastX = chart.timeScale().timeToCoordinate(lastTime);
+  if (
+    firstX === null ||
+    lastX === null ||
+    !Number.isFinite(firstX) ||
+    !Number.isFinite(lastX)
+  ) {
+    return null;
+  }
+  return { firstTime, lastTime, firstX, lastX };
+}
+
+function drawVpocStepLine(ctx, points, color, lineWidth, plotRight, height) {
+  if (!Array.isArray(points) || points.length === 0) return;
+  const coords = [];
+  for (const point of points) {
+    const x = chart.timeScale().timeToCoordinate(point.time);
+    const y = candleSeries.priceToCoordinate(Number(point.value));
+    if (
+      x === null ||
+      y === null ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y)
+    ) {
+      continue;
+    }
+    coords.push({ x, y });
+  }
+  if (coords.length === 0) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, plotRight, height);
+  ctx.clip();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lineWidth;
+  ctx.lineJoin = 'miter';
+  ctx.beginPath();
+  ctx.moveTo(coords[0].x, coords[0].y);
+  for (let i = 1; i < coords.length; i += 1) {
+    const prev = coords[i - 1];
+    const cur = coords[i];
+    if (cur.x === prev.x) {
+      ctx.lineTo(cur.x, cur.y);
+    } else {
+      ctx.lineTo(cur.x, prev.y);
+      ctx.lineTo(cur.x, cur.y);
+    }
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawProfileOverlay() {
+  const canvas = els.profileCanvas;
+  if (!canvas || !chart || !candleSeries) return;
+  const width = els.chart.clientWidth;
+  const height = els.chart.clientHeight;
+  if (!width || !height) return;
+  const dpr = window.devicePixelRatio || 1;
+  const pixelWidth = Math.max(1, Math.round(width * dpr));
+  const pixelHeight = Math.max(1, Math.round(height * dpr));
+  if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const scaleWidth =
+    typeof chart.priceScale('right').width === 'function' ? chart.priceScale('right').width() : 64;
+  const plotRight = Math.max(0, width - scaleWidth);
+  if (plotRight <= 0) return;
+
+  // Prior-session final VAH/VAL/VPOC dashed references, confined to the prior session range.
+  const previous = state.previousValueArea;
+  if (previous && typeof previous === 'object') {
+    const range = sessionBarRange(previous.sessionStartMs, previous.sessionEndMs);
+    if (range) {
+      const left = Math.max(0, Math.min(range.firstX, range.lastX));
+      const right = Math.min(plotRight, Math.max(range.firstX, range.lastX));
+      if (right > left) {
+        const drawPreviousLine = (price, color) => {
+          if (price === null || price === undefined || !Number.isFinite(Number(price))) return;
+          const y = candleSeries.priceToCoordinate(Number(price));
+          if (y === null || !Number.isFinite(y) || y < -2 || y > height + 2) return;
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(left, Math.round(y) + 0.5);
+          ctx.lineTo(right, Math.round(y) + 0.5);
+          ctx.stroke();
+          ctx.restore();
+        };
+        drawPreviousLine(previous.val, 'rgba(122, 162, 255, 0.55)');
+        drawPreviousLine(previous.vah, 'rgba(122, 162, 255, 0.55)');
+        drawPreviousLine(previous.vpoc, 'rgba(255, 212, 0, 0.5)');
+      }
+    }
+  }
+
+  let profiles = (Array.isArray(state.sessionProfiles) ? state.sessionProfiles : []).filter(
+    (profile) => profile && Array.isArray(profile.levels) && profile.levels.length > 0,
+  );
+  if (profiles.length === 0 && state.valueArea && Array.isArray(state.valueAreaLevels) && state.valueAreaLevels.length > 0) {
+    profiles = [
+      {
+        ...state.valueArea,
+        active: true,
+        previous: false,
+        levels: state.valueAreaLevels,
+      },
+    ];
+  }
+  if (profiles.length === 0) return;
+
+  const tickSize =
+    Number.isFinite(Number(state.instrument?.tickSize)) && Number(state.instrument.tickSize) > 0
+      ? Number(state.instrument.tickSize)
+      : 0.01;
+  let tickHeight = 2;
+  outer: for (const profile of profiles) {
+    for (const level of profile.levels) {
+      if (!level) continue;
+      const price = Number(level.price);
+      if (!Number.isFinite(price) || price <= 0) continue;
+      const firstY = candleSeries.priceToCoordinate(price);
+      const lowerY = candleSeries.priceToCoordinate(price - tickSize);
+      if (
+        firstY !== null &&
+        lowerY !== null &&
+        Number.isFinite(firstY) &&
+        Number.isFinite(lowerY) &&
+        Math.abs(firstY - lowerY) > 0
+      ) {
+        tickHeight = Math.abs(firstY - lowerY);
+      }
+      break outer;
+    }
+  }
+  const barHeight =
+    tickHeight >= 2 ? Math.max(1, Math.min(26, tickHeight * 0.78)) : Math.max(1, tickHeight - 0.15);
+  const maxBarWidth = Math.max(32, Math.min(100, plotRight * 0.11));
+  const epsilon = tickSize / 2;
+
+  // Volume-profile histograms anchored at each session's start (bars extend right).
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, plotRight, height);
+  ctx.clip();
+  for (const profile of profiles) {
+    const range = sessionBarRange(profile.sessionStartMs, profile.sessionEndMs);
+    if (!range) continue;
+    const anchorX = range.firstX;
+    if (anchorX > plotRight || anchorX + maxBarWidth < 0) continue;
+
+    const valid = [];
+    let maxVolume = 0;
+    for (const level of profile.levels) {
+      if (!level) continue;
+      const price = Number(level.price);
+      const volume = Number(level.volume);
+      if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(volume) || volume <= 0) continue;
+      valid.push({ price, volume });
+      if (volume > maxVolume) maxVolume = volume;
+    }
+    if (valid.length === 0 || maxVolume <= 0) continue;
+
+    const vpoc = Number(profile.vpoc);
+    const vah = Number(profile.vah);
+    const val = Number(profile.val);
+    const active = Boolean(profile.active);
+    for (const level of valid) {
+      const y = candleSeries.priceToCoordinate(level.price);
+      if (y === null || !Number.isFinite(y) || y + barHeight < 0 || y - barHeight > height) continue;
+      const barWidth = Math.max(1, (level.volume / maxVolume) * maxBarWidth);
+      const inValueArea =
+        Number.isFinite(vah) &&
+        Number.isFinite(val) &&
+        level.price >= val - epsilon &&
+        level.price <= vah + epsilon;
+      const isVpoc = Number.isFinite(vpoc) && Math.abs(level.price - vpoc) < epsilon;
+      ctx.fillStyle = isVpoc
+        ? `rgba(255, 212, 0, ${active ? 0.60 : 0.45})`
+        : inValueArea
+          ? `rgba(255, 212, 0, ${active ? 0.34 : 0.22})`
+          : `rgba(157, 123, 255, ${active ? 0.24 : 0.16})`;
+      ctx.fillRect(anchorX, y - barHeight / 2, barWidth, barHeight);
+    }
+  }
+  ctx.restore();
+
+  // Developing VPOC step line for every session (current + previous + older history).
+  for (const profile of profiles) {
+    const data = buildVpocStepSeries({
+      history: profile.vpocHistory,
+      barTimes: state.sortedTimes,
+      barPeriodSec: state.barPeriod,
+      sessionStartMs: profile.sessionStartMs,
+      sessionEndMs: profile.sessionEndMs,
+    });
+    drawVpocStepLine(
+      ctx,
+      data,
+      profile.active ? VPOC_COLOR : 'rgba(255, 212, 0, 0.68)',
+      profile.active ? 2 : 1.5,
+      plotRight,
+      height,
+    );
+  }
 }
 
 function renderQuoteAndStatus() {
@@ -578,6 +826,9 @@ function applyStatePayload(payload) {
   state.quote = payload.quote || null;
   state.providerStatus = payload.status || null;
   state.valueArea = payload.valueArea || null;
+  state.valueAreaLevels = Array.isArray(payload.valueAreaLevels) ? payload.valueAreaLevels : [];
+  state.previousValueArea = payload.previousValueArea || null;
+  state.sessionProfiles = Array.isArray(payload.sessionProfiles) ? payload.sessionProfiles : [];
   if (Number.isFinite(Number(payload.barPeriod)) && Number(payload.barPeriod) > 0) {
     const nextPeriod = Number(payload.barPeriod);
     if (nextPeriod !== state.barPeriod) {
@@ -601,6 +852,9 @@ function handleSnapshot(snapshot) {
   state.quote = snapshot.quote || null;
   state.providerStatus = snapshot.status || null;
   state.valueArea = snapshot.valueArea || null;
+  state.valueAreaLevels = Array.isArray(snapshot.valueAreaLevels) ? snapshot.valueAreaLevels : [];
+  state.previousValueArea = snapshot.previousValueArea || null;
+  state.sessionProfiles = Array.isArray(snapshot.sessionProfiles) ? snapshot.sessionProfiles : [];
   if (Number.isFinite(Number(snapshot.barPeriod))) state.barPeriod = Number(snapshot.barPeriod);
   if (Number.isFinite(Number(snapshot.serverTime))) state.serverTime = Number(snapshot.serverTime);
   if (Number.isFinite(Number(snapshot.seq))) state.lastSnapshotSeq = Number(snapshot.seq);

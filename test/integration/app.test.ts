@@ -18,6 +18,7 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
   // Wednesday 2026-12-16 10:00:05 CT (CST) -> accumulating RTH session.
   const nowMs = Date.UTC(2026, 11, 16, 16, 0, 5);
   const sessionStartSec = Date.UTC(2026, 11, 16, 14, 30, 0) / 1000;
+  const prevSessionStartSec = Date.UTC(2026, 11, 15, 23, 0, 0) / 1000; // Tue 17:00 CT evening
   const cutoffSec = Math.floor(nowMs / 1000);
   const currentMinuteStart = Math.floor(cutoffSec / 60) * 60;
   const nativeEndSec = currentMinuteStart;
@@ -25,6 +26,32 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
   const server = new FakeRithmicServer({
     historyFrames: (_request, id) => [{ user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] }],
     volumeProfileFrames: (request, id) => {
+      if (request.start_index === prevSessionStartSec) {
+        return [
+          {
+            user_msg: [id],
+            rq_handler_rp_code: ['0'],
+            rp_code: [],
+            symbol: 'ESH7',
+            exchange: 'CME',
+            period: '1',
+            marker: prevSessionStartSec + 60,
+            num_trades: 2,
+            volume: 12,
+            bid_volume: 6,
+            ask_volume: 6,
+            open_price: 6995,
+            high_price: 6995,
+            low_price: 6995,
+            close_price: 6995,
+            profile_price: [6995],
+            profile_no_aggressor_volume_64: [0],
+            profile_bid_volume_64: [6],
+            profile_ask_volume_64: [6],
+          },
+          { user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] },
+        ];
+      }
       assert.equal(request.start_index, sessionStartSec);
       return [
         {
@@ -168,6 +195,7 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
     if (va && va.totalVolume === 21) break;
     await sleep(15);
   }
+  assert.equal(va.sessionKind, 'rth');
   assert.equal(va.sessionDate, '2026-12-16');
   assert.equal(va.phase, 'accumulating');
   assert.equal(va.complete, true);
@@ -185,11 +213,27 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
     { price: 7001, volume: 5 },
     { price: 7002, volume: 4 },
   ]);
+  assert.equal(levelsBody.previousValueArea?.sessionKind, 'evening');
+  assert.equal(levelsBody.previousValueArea?.sessionDate, '2026-12-15');
+  assert.equal(levelsBody.previousValueArea?.vpoc, 6995);
+  assert.equal(levelsBody.previousValueArea?.vah, 6995);
+  assert.equal(levelsBody.previousValueArea?.val, 6995);
+  assert.equal(levelsBody.previousValueArea?.totalVolume, 12);
 
   const snapshotBody = (await (await fetch(`http://127.0.0.1:${port}/api/snapshot`)).json()) as any;
   assert.equal(snapshotBody.valueArea.vpoc, 7000);
   assert.equal(snapshotBody.valueArea.complete, true);
   assert.deepEqual(snapshotBody.valueArea.vpocHistory, [{ timeMs: sessionStartSec * 1000, price: 7000 }]);
+  assert.deepEqual(snapshotBody.valueAreaLevels, levelsBody.levels);
+  assert.equal(snapshotBody.previousValueArea.vpoc, 6995);
+  assert.equal(snapshotBody.sessionProfiles.length, 2);
+  assert.equal(snapshotBody.sessionProfiles[0].sessionKind, 'evening');
+  assert.equal(snapshotBody.sessionProfiles[0].previous, true);
+  assert.equal(snapshotBody.sessionProfiles[0].vpoc, 6995);
+  assert.equal(snapshotBody.sessionProfiles[1].sessionKind, 'rth');
+  assert.equal(snapshotBody.sessionProfiles[1].active, true);
+  assert.equal(snapshotBody.sessionProfiles[1].vpoc, 7000);
+  assert.equal(snapshotBody.sessionProfiles[1].levels.length, 4);
 
   ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
   const wsMessages: any[] = [];
@@ -219,6 +263,8 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
   assert.deepEqual(initial.snapshot.valueArea.vpocHistory, [
     { timeMs: sessionStartSec * 1000, price: 7000 },
   ]);
+  assert.equal(initial.snapshot.previousValueArea.vpoc, 6995);
+  assert.equal(initial.snapshot.valueAreaLevels.length, 4);
 
   // Live trade pushes 7002 to 12 contracts -> new VPOC immediately.
   server.pushTicker('LastTrade', {
@@ -243,42 +289,77 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
     { timeMs: sessionStartSec * 1000, price: 7000 },
     { timeMs: (cutoffSec + 2) * 1000, price: 7002 },
   ]);
+  assert.deepEqual(updated.state.valueAreaLevels.find((level: any) => level.price === 7002), {
+    price: 7002,
+    volume: 12,
+  });
+  assert.equal(updated.state.previousValueArea.vpoc, 6995);
   ws.close();
 });
 
-test('full app: 08:30 CT boundary timer clears the frozen profile and starts a fresh session', async (t) => {
+test('full app: 08:30 CT boundary archives the evening profile and resets RTH empty', async (t) => {
   const thursdayOpen = Date.UTC(2026, 11, 17, 14, 30, 0); // Thu 08:30:00 CT
-  const wednesdayStartSec = Date.UTC(2026, 11, 16, 14, 30, 0) / 1000;
+  const eveningStartSec = Date.UTC(2026, 11, 16, 23, 0, 0) / 1000; // Wed 17:00 CT
+  const wedRthStartSec = Date.UTC(2026, 11, 16, 14, 30, 0) / 1000;
   const startReal = Date.now();
-  const startFake = thursdayOpen - 140; // 08:29:59.860 CT
+  const startFake = thursdayOpen - 600; // 08:29:59.400 CT
   const now = () => startFake + (Date.now() - startReal);
 
   const server = new FakeRithmicServer({
     historyFrames: (_request, id) => [{ user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] }],
-    volumeProfileFrames: (_request, id) => [
-      {
-        user_msg: [id],
-        rq_handler_rp_code: ['0'],
-        rp_code: [],
-        symbol: 'ESH7',
-        exchange: 'CME',
-        period: '1',
-        marker: wednesdayStartSec + 60,
-        num_trades: 2,
-        volume: 10,
-        bid_volume: 5,
-        ask_volume: 5,
-        open_price: 7000,
-        high_price: 7000,
-        low_price: 7000,
-        close_price: 7000,
-        profile_price: [7000],
-        profile_no_aggressor_volume_64: [0],
-        profile_bid_volume_64: [5],
-        profile_ask_volume_64: [5],
-      },
-      { user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] },
-    ],
+    volumeProfileFrames: (request, id) => {
+      if (request.start_index === eveningStartSec) {
+        return [
+          {
+            user_msg: [id],
+            rq_handler_rp_code: ['0'],
+            rp_code: [],
+            symbol: 'ESH7',
+            exchange: 'CME',
+            period: '1',
+            marker: eveningStartSec + 60,
+            num_trades: 2,
+            volume: 10,
+            bid_volume: 5,
+            ask_volume: 5,
+            open_price: 7050,
+            high_price: 7050,
+            low_price: 7050,
+            close_price: 7050,
+            profile_price: [7050],
+            profile_no_aggressor_volume_64: [0],
+            profile_bid_volume_64: [5],
+            profile_ask_volume_64: [5],
+          },
+          { user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] },
+        ];
+      }
+      assert.equal(request.start_index, wedRthStartSec);
+      return [
+        {
+          user_msg: [id],
+          rq_handler_rp_code: ['0'],
+          rp_code: [],
+          symbol: 'ESH7',
+          exchange: 'CME',
+          period: '1',
+          marker: wedRthStartSec + 60,
+          num_trades: 2,
+          volume: 20,
+          bid_volume: 10,
+          ask_volume: 10,
+          open_price: 7000,
+          high_price: 7000,
+          low_price: 7000,
+          close_price: 7000,
+          profile_price: [7000],
+          profile_no_aggressor_volume_64: [0],
+          profile_bid_volume_64: [10],
+          profile_ask_volume_64: [10],
+        },
+        { user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] },
+      ];
+    },
     onSubscribe: (_info, message) => {
       if (message.symbol !== 'ESH7') return;
       const sec = Math.floor(now() / 1000);
@@ -336,31 +417,38 @@ test('full app: 08:30 CT boundary timer clears the frozen profile and starts a f
   });
   await instance.start();
   const port = (instance.httpServer.address() as AddressInfo).port;
-  const getValueArea = async () => {
-    const body = (await (await fetch(`http://127.0.0.1:${port}/api/value-area`)).json()) as any;
-    return body.valueArea;
-  };
+  const getProfile = async () => (await (await fetch(`http://127.0.0.1:${port}/api/value-area`)).json()) as any;
 
-  let va: any = null;
+  let body: any = null;
   const seedDeadline = Date.now() + 1500;
   while (Date.now() < seedDeadline) {
-    va = await getValueArea();
-    if (va?.totalVolume === 10) break;
+    body = await getProfile();
+    if (body?.valueArea?.totalVolume === 10 && body?.previousValueArea?.vpoc === 7000) break;
     await sleep(10);
   }
+  let va = body.valueArea;
+  assert.equal(va.sessionKind, 'evening');
   assert.equal(va.sessionDate, '2026-12-16');
-  assert.equal(va.phase, 'frozen');
-  assert.equal(va.vpoc, 7000);
+  assert.equal(va.phase, 'accumulating');
+  assert.equal(va.vpoc, 7050);
   assert.equal(va.complete, true);
-  assert.deepEqual(va.vpocHistory, [{ timeMs: wednesdayStartSec * 1000, price: 7000 }]);
+  assert.equal(va.source, 'rithmic-profile');
+  assert.deepEqual(va.vpocHistory, [{ timeMs: eveningStartSec * 1000, price: 7050 }]);
+  assert.equal(body.previousValueArea.sessionKind, 'rth');
+  assert.equal(body.previousValueArea.sessionDate, '2026-12-16');
+  assert.equal(body.previousValueArea.vpoc, 7000);
+  assert.equal(body.previousValueArea.vah, 7000);
+  assert.equal(body.previousValueArea.val, 7000);
 
-  // The boundary timer fires at 08:30 CT and clears the frozen profile even without a trade.
-  const resetDeadline = Date.now() + 2000;
+  // The boundary timer fires at 08:30 CT: archive evening, reset RTH empty even without a trade.
+  const resetDeadline = Date.now() + 2500;
   while (Date.now() < resetDeadline) {
-    va = await getValueArea();
-    if (va?.sessionDate === '2026-12-17' && va?.vpoc === null) break;
+    body = await getProfile();
+    va = body.valueArea;
+    if (va?.sessionKind === 'rth' && va?.sessionDate === '2026-12-17' && va?.vpoc === null) break;
     await sleep(15);
   }
+  assert.equal(va.sessionKind, 'rth');
   assert.equal(va.sessionDate, '2026-12-17');
   assert.equal(va.phase, 'empty');
   assert.equal(va.vpoc, null);
@@ -368,8 +456,14 @@ test('full app: 08:30 CT boundary timer clears the frozen profile and starts a f
   assert.equal(va.val, null);
   assert.equal(va.totalVolume, 0);
   assert.deepEqual(va.vpocHistory, []);
+  assert.equal(body.previousValueArea.sessionKind, 'evening');
+  assert.equal(body.previousValueArea.sessionDate, '2026-12-16');
+  assert.equal(body.previousValueArea.vpoc, 7050);
+  assert.equal(body.previousValueArea.vah, 7050);
+  assert.equal(body.previousValueArea.val, 7050);
+  assert.equal(body.previousValueArea.totalVolume, 10);
 
-  // First RTH trade of the new session starts a fresh profile.
+  // First RTH trade of the new session starts a fresh profile while prior evening remains.
   const tradeSec = Math.floor(now() / 1000) + 1;
   server.pushTicker('LastTrade', {
     symbol: 'ESH7',
@@ -384,10 +478,12 @@ test('full app: 08:30 CT boundary timer clears the frozen profile and starts a f
   });
   const liveDeadline = Date.now() + 1500;
   while (Date.now() < liveDeadline) {
-    va = await getValueArea();
+    body = await getProfile();
+    va = body.valueArea;
     if (va?.sessionDate === '2026-12-17' && va?.vpoc === 7010) break;
     await sleep(15);
   }
+  assert.equal(va.sessionKind, 'rth');
   assert.equal(va.sessionDate, '2026-12-17');
   assert.equal(va.phase, 'accumulating');
   assert.equal(va.vpoc, 7010);
@@ -397,6 +493,8 @@ test('full app: 08:30 CT boundary timer clears the frozen profile and starts a f
   assert.equal(va.complete, false);
   assert.equal(va.source, 'live');
   assert.deepEqual(va.vpocHistory, [{ timeMs: tradeSec * 1000, price: 7010 }]);
+  assert.equal(body.previousValueArea.vpoc, 7050);
+  assert.equal(body.previousValueArea.sessionKind, 'evening');
 });
 
 test('full app: REST + browser WebSocket snapshot/state/bars, official bar override, UI assets, no secrets', async (t) => {
