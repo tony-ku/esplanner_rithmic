@@ -91,8 +91,8 @@ async function runMarkets(args: string[]): Promise<void> {
     reconnectBaseMs: r.reconnectBaseMs,
     reconnectMaxMs: r.reconnectMaxMs,
     historyWaitMs: r.historyWaitMs,
-    historyPageLimit: 2,
-    historyMaxPages: 1,
+    historyPageLimit: 10000,
+    historyMaxPages: 2,
   });
 
   const counts = { trade: 0, snapshotTrade: 0, quote: 0, book: 0, officialBar: 0, status: 0 };

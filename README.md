@@ -66,10 +66,10 @@ On startup the server binds loopback first, then connects the Ticker and History
 | Key | Purpose | Example |
 |---|---|---|
 | `DATA_PROVIDER` | `rprotocol` or `plugin` | `rprotocol` |
-| `RITHMIC_WS_URL` | Rithmic WebSocket endpoint from your kit/account | `wss://...` from kit |
+| `RITHMIC_WS_URL` | Rithmic WebSocket endpoint. Use `wss://rprotocol.rithmic.com:443` for firm/production systems (Apex, Rithmic 01, paper, etc.). `wss://rituz00100.rithmic.com:443` is **test-only** and only serves `Rithmic Test` (other systems get error 1067). | `wss://rprotocol.rithmic.com:443` |
 | `RITHMIC_CA_FILE` | TLS trust file (defaults to bundled cert) | `certs/rithmic_ssl_cert_auth_params` |
-| `RITHMIC_SYSTEM` | System name (confirm with system discovery) | from `probe --systems` |
-| `RITHMIC_USER` / `RITHMIC_PASSWORD` | Server-only Rithmic credentials | never sent to browser |
+| `RITHMIC_SYSTEM` | System name from your broker/firm or `probe --systems` | `Apex`, `Rithmic 01`, `Rithmic Paper Trading`, … |
+| `RITHMIC_USER` / `RITHMIC_PASSWORD` | Server-only Rithmic credentials. If the password contains `#`, `$`, spaces, or quotes, wrap it in **single quotes** (`RITHMIC_PASSWORD='pa#ss$word'`); an unquoted `#` is treated by dotenv as a comment and truncates the password. | never sent to browser |
 | `RITHMIC_SYMBOL_MODE` | `explicit` (recommended) or `front-month` | `explicit` |
 | `RITHMIC_SYMBOL` | Contract (`explicit`) or root symbol (`front-month`) | `ESH7` or `ES` |
 | `RITHMIC_EXCHANGE` | Exchange code | `CME` |
@@ -91,6 +91,7 @@ npm run probe -- --markets --seconds 15
 - `--systems` sends template 16 and prints system names from 17 (no login). Requires `RITHMIC_WS_URL` and CA.
 - `--gateways` sends template 20/21 for `--system` or `RITHMIC_SYSTEM`.
 - `--markets` loads the current `.env`, logs into Ticker and History plants, subscribes `LAST_TRADE | BBO | ORDER_BOOK`, loads history, and prints sanitized event counts, first trades/quotes/book images, live TimeBars, and book state/`update_type` counts. Credentials are never printed.
+- **Endpoint vs system:** `wss://rituz00100.rithmic.com:443` is the Rithmic **Test** gateway and only lists `Rithmic Test`. Firm/production systems such as `Apex`, `Rithmic 01`, and `Rithmic Paper Trading` are served by production endpoints: for example Rithmic lists **Chicago Area** as `wss://rprotocol-mobile.rithmic.com:443`, with other regional gateways (`rprotocol-nyc`, `rprotocol-ie`, `rprotocol-de`, …) and the global `wss://rprotocol.rithmic.com:443`. R|Protocol login has no gateway field — the WebSocket endpoint selects the gateway. A mismatch returns Rithmic code `1067` (“System name received is invalid”).
 
 The probe is the quickest way to validate the live-capture assumptions listed in §10.
 
@@ -134,7 +135,7 @@ Key source files:
 - Requests correlate by `user_msg`; no `ws.once('message')` RPC shortcuts.
 - Heartbeats use the server-provided `heartbeat_interval`; template 75 reject and template 77 forced logout are handled. Auth failure and forced logout do **not** auto-retry.
 - LastTrade/BBO are merged with `presence_bits` and `clear_bits`; 64-bit `_64` size/volume fields are preferred; initial snapshots seed state without becoming trade prints/bars.
-- OrderBook: `SNAPSHOT_IMAGE` replaces the book; `SOLO` is atomic; `BEGIN/MIDDLE/END` batches commit atomically at `END`; `CLEAR_ORDER_BOOK`/`NO_BOOK`/unknown/crossed/invalid updates fail safe to `stale`/`unavailable`; zero size deletes a level; depth and update timestamps are preserved.
+- OrderBook: `SNAPSHOT_IMAGE` replaces the book; `SOLO` updates are independent per-side deltas with zero-size levels deleting a price; `BEGIN/MIDDLE/END` batches commit atomically at `END`; `CLEAR_ORDER_BOOK`/`NO_BOOK`/unknown/invalid updates fail safe to `stale`/`unavailable`; depth and update timestamps are preserved. A live Apex/CME capture showed that a `SOLO` bid at the old best-ask price can arrive a few messages before the opposite-side zero-size delete, so transient crosses are applied and converge instead of marking the book stale.
 - History: template 202 replay (`MINUTE_BAR`, period 1, `resume_bars=true`), `marker` is **close** time → converted to bar open time; data vs terminal frames detected via `rq_handler_rp_code`/`rp_code`; 10,000-bar cap handled by pagination + dedupe + no-progress stop.
 - Live 1-minute TimeBars (template 200 request / 201 response, template 250 data) replace tick-aggregated bars for the same bucket and never add volume on top.
 - Tick-level aggregation: exchange source time preferred when valid and within 5s of gateway time; late trades correct live buckets; official bars are immutable against later ticks.
@@ -203,7 +204,7 @@ npm run build
 
 Coverage highlights:
 
-- **Unit:** tick/price formatting; trade/quote presence/clear-bit merges; OrderBook state machine (snapshot/solo/batch/clear/no-book/crossed/off-tick); BarEngine OHLCV/late trades/official override/retention; CT/DST formatting and session classification; quote view/status mapping; ProtoBuf builders/framing/template IDs/64-bit helpers; LastTrade/BBO/OrderBook/TimeBar/reference/front-month decoders; history pagination/dedupe/no-progress/page-cap; backoff/heartbeat timing; config validation.
+- **Unit:** tick/price formatting; trade/quote presence/clear-bit merges; OrderBook state machine (snapshot/solo/batch/clear/no-book/transient-cross convergence/off-tick); BarEngine OHLCV/late trades/official override/retention; CT/DST formatting and session classification; quote view/status mapping; ProtoBuf builders/framing/template IDs/64-bit helpers; LastTrade/BBO/OrderBook/TimeBar/reference/front-month decoders; history pagination/dedupe/no-progress/page-cap; backoff/heartbeat timing; config validation.
 - **Integration:** fake Rithmic WSS server (Ticker + History plants) exercising login, reference data, subscribe bits 7, snapshots/deltas, OrderBook batches, history replay, live TimeBar, graceful unsubscribe/logout, auth failure without retries, ticker reconnect + resubscribe + gap backfill, history replay failure degradation, front-month resolution, system/gateway discovery; fake `R | API+` bridge exercising canonical events, history, bad-token non-retry, transient plugin-not-connected recovery, WebSocket drop/resubscribe/backfill; full app server test (REST + browser WS + official bar immutability + no credential leaks + local assets); UiHub coalescing/chunking/slow-client snapshot fallback.
 - **Not covered by automation:** actual Rithmic account connectivity. Follow §4 with your credentials in a safe session.
 
@@ -211,8 +212,8 @@ Coverage highlights:
 
 ## 9. Known limitations (v1)
 
-- **No live Rithmic credentials were available during development.** Protocol code follows the official 0.91.0.0 kit and is verified against synthetic/fake servers; run `probe --markets` before relying on live data.
-- **OrderBook live semantics need a capture check.** `SNAPSHOT_IMAGE` is treated as a full replacement; `BEGIN/MIDDLE/END` commit at `END`; deltas before a synced image are rejected as stale. If a live capture shows a different image/batch convention, update only `BookEngine` + tests.
+- **Automated tests use fake servers.** A live probe was run against an Apex/CME `ESH7` session and verified Ticker + History login, 64-bit LastTrade/BBO streams, a 600-level OrderBook (`SNAPSHOT_IMAGE` 3 followed by `SOLO` 7 deltas), 1-minute history replay, and live TimeBar subscription. Run `npm.cmd run probe -- --markets --seconds 15` on your own session before relying on it.
+- **OrderBook live semantics (verified in a live capture):** `SNAPSHOT_IMAGE` is the initial full replacement; `SOLO` carries independent per-side deltas with size `0` deletes; transient crossing between opposite-side deltas is normal and allowed to converge. `BEGIN/MIDDLE/END` still commit at `END`; updates before a synced image are rejected as stale.
 - **Plugin Mode C# bridge is gated** on obtaining the official R | API+ SDK; do not use the older DLL bundled with NinjaTrader. See `bridge/README.md`.
 - **One-minute timeframe in the UI.** The server/bar engine is parameterized for other periods (`BAR_PERIOD` divisor/multiple of 60) but v1 UI has no timeframe/timezone selector.
 - **Standard decimal tick products only.** Exotic tick-size/price-display formats are flagged unsupported rather than rendered with wrong precision.

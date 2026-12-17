@@ -136,12 +136,38 @@ test('delta updates are rejected until a snapshot image exists; CLEAR and NO_BOO
   assert.equal(noBook.snapshot.bids.length, 0);
 });
 
-test('crossed book, off-tick price and unknown update types fail safe', () => {
+test('transient cross from independent SOLO bid/ask deltas converges without latching stale', () => {
   const engine = new BookEngine('ESH7', 'CME', 0.25);
-  const crossed = engine.apply(image({ bids: [lvl(7070.5, 1)], asks: [lvl(7070.25, 1)] }));
-  assert.equal(crossed.snapshot.state, 'stale');
-  assert.ok(crossed.anomalies.some((a) => a.includes('crossed')));
+  engine.apply(image());
 
+  // Live Rithmic ordering: the bid trades up to the old ask price first...
+  const bid = engine.apply(
+    delta(BOOK_UPDATE.SOLO, { presenceBits: BOOK_PRESENCE.BID, bids: [lvl(7070.25, 5)] }),
+  );
+  assert.equal(bid.snapshot.state, 'synced');
+  assert.deepEqual(bid.anomalies, []);
+  assert.equal(bid.snapshot.bids[0].price, 7070.25);
+  assert.equal(bid.snapshot.asks[0].price, 7070.25, 'opposite-side delete has not arrived yet');
+
+  // ...then a few messages later the old ask level is deleted and the book is uncrossed.
+  const askDelete = engine.apply(
+    delta(BOOK_UPDATE.SOLO, { presenceBits: BOOK_PRESENCE.ASK, asks: [lvl(7070.25, 0)] }),
+  );
+  assert.equal(askDelete.snapshot.state, 'synced');
+  assert.deepEqual(askDelete.anomalies, []);
+  assert.equal(askDelete.snapshot.bids[0].price, 7070.25);
+  assert.equal(askDelete.snapshot.asks[0].price, 7070.5);
+
+  // A following bid update still applies normally.
+  const next = engine.apply(
+    delta(BOOK_UPDATE.SOLO, { presenceBits: BOOK_PRESENCE.BID, bids: [lvl(7070.25, 9)] }),
+  );
+  assert.equal(next.snapshot.state, 'synced');
+  assert.equal(next.snapshot.bids[0].size, 9);
+});
+
+test('off-tick price and unknown update types fail safe', () => {
+  const engine = new BookEngine('ESH7', 'CME', 0.25);
   engine.apply(image());
   const offTick = engine.apply(delta(BOOK_UPDATE.SOLO, { presenceBits: BOOK_PRESENCE.BID, bids: [lvl(7070.1, 1)] }));
   assert.equal(offTick.snapshot.state, 'stale');

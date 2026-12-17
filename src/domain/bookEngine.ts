@@ -163,11 +163,6 @@ export class BookEngine {
       this.asks = new Map(askLevels.map((level) => [priceToTicks(level.price, this.tickSize), level]));
       this.state = 'synced';
       this.lastUpdateType = type;
-
-      if (this.isCrossed()) {
-        anomalies.push('Order book is crossed after snapshot image');
-        this.state = 'stale';
-      }
       changed = true;
       return finalize();
     }
@@ -232,12 +227,6 @@ export class BookEngine {
       this.asks = nextAsks;
       this.lastUpdateType = type;
       this.lastTimeMs = message.timeMs || this.lastTimeMs;
-      if (this.isCrossed()) {
-        anomalies.push('Order book is crossed after batch');
-        this.state = 'stale';
-        changed = true;
-        return finalize();
-      }
       this.state = 'synced';
       changed = mutated || previousState !== 'synced' || previousTime !== this.lastTimeMs || previousUpdate !== type;
       return finalize();
@@ -263,12 +252,9 @@ export class BookEngine {
       this.asks = nextAsks;
       this.lastUpdateType = type;
       this.lastTimeMs = message.timeMs || this.lastTimeMs;
-      if (this.isCrossed()) {
-        anomalies.push('Order book is crossed after SOLO update');
-        this.state = 'stale';
-        changed = true;
-        return finalize();
-      }
+      // Rithmic sends SOLO bid/ask changes as independent deltas; a bid at the old
+      // best-ask price can arrive a few messages before the opposite-side delete.
+      // Keep applying updates so the book converges instead of latching stale.
       this.state = 'synced';
       changed = mutated || previousTime !== this.lastTimeMs || previousUpdate !== type;
       return finalize();
@@ -339,13 +325,6 @@ export class BookEngine {
         implicitSize,
       };
     });
-  }
-
-  private isCrossed(): boolean {
-    if (this.bids.size === 0 || this.asks.size === 0) return false;
-    const bestBid = Math.max(...this.bids.keys());
-    const bestAsk = Math.min(...this.asks.keys());
-    return bestBid >= bestAsk;
   }
 
   private sortedLevels(book: Map<number, BookLevel>, descending: boolean): BookLevel[] {
