@@ -2,6 +2,79 @@
 
 const LETTER_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 
+export const TPO_LETTER_MIN_ROW_HEIGHT = 15;
+export const TPO_BLOCK_MIN_ROW_HEIGHT = 6;
+export const TPO_MIN_ROW_HEIGHT = 4;
+
+function clampNumber(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Compute the visible vertical window for a TPO chart. Readable letters/blocks
+ * are never shrunk below a legible height to fit the whole price range; the
+ * chart scrolls vertically instead.
+ */
+export function computeTpoViewport({
+  minRow,
+  maxRow,
+  plotHeight,
+  plotTop = 0,
+  zoomPx = null,
+  displayMode = 'letters',
+  topRow = null,
+  anchorRow = null,
+}) {
+  const rowCount = maxRow - minRow + 1;
+  const safePlotHeight = Math.max(1, plotHeight);
+  const autoMin = displayMode === 'blocks' ? TPO_BLOCK_MIN_ROW_HEIGHT : TPO_LETTER_MIN_ROW_HEIGHT;
+  let pxPerRow;
+  let overflow = false;
+  let resolvedTop = maxRow;
+  const hasManualZoom = zoomPx !== null && zoomPx !== undefined && Number.isFinite(Number(zoomPx));
+  if (!hasManualZoom) {
+    const fit = safePlotHeight / Math.max(1, rowCount);
+    if (fit >= autoMin) {
+      pxPerRow = Math.min(36, fit);
+      overflow = false;
+    } else {
+      pxPerRow = autoMin;
+      overflow = rowCount * pxPerRow > safePlotHeight + 0.5;
+    }
+  } else {
+    pxPerRow = clampNumber(Number(zoomPx), TPO_MIN_ROW_HEIGHT, 90);
+    overflow = rowCount * pxPerRow > safePlotHeight + 0.5;
+  }
+  if (overflow) {
+    const visibleRows = Math.max(1, Math.floor(safePlotHeight / pxPerRow));
+    if (topRow !== null && topRow !== undefined && Number.isFinite(Number(topRow))) {
+      resolvedTop = Math.round(Number(topRow));
+    } else {
+      const anchor = anchorRow !== null && anchorRow !== undefined && Number.isFinite(Number(anchorRow))
+        ? Number(anchorRow)
+        : maxRow;
+      resolvedTop = Math.round(anchor + Math.floor(visibleRows / 2));
+    }
+    const minTop = minRow + Math.min(visibleRows - 1, rowCount - 1);
+    resolvedTop = clampNumber(resolvedTop, minTop, maxRow);
+  } else {
+    resolvedTop = maxRow;
+  }
+  const gridHeight = rowCount * pxPerRow;
+  const gridTop = overflow ? plotTop : plotTop + Math.max(0, (safePlotHeight - gridHeight) / 2);
+  const visibleMinRow = overflow
+    ? Math.max(minRow, resolvedTop - Math.floor(safePlotHeight / pxPerRow) - 1)
+    : minRow;
+  return {
+    pxPerRow,
+    topRow: resolvedTop,
+    gridTop,
+    overflow,
+    visibleMinRow,
+    visibleRows: overflow ? Math.floor(safePlotHeight / pxPerRow) + 1 : rowCount,
+  };
+}
+
 export function priceToTicks(price, tickSize) {
   const tick = Number(tickSize);
   if (!Number.isFinite(price) || !Number.isFinite(tick) || tick <= 0) return 0;
@@ -365,6 +438,18 @@ export function buildTpoSessionProfile(session, instrument, settings) {
 
   const va = computeTpoValueArea(rows, settings.valueAreaPercent, settings.valueAreaMethod);
   const volumeStats = computeVolumeProfileRows(rows, settings.valueAreaPercent);
+  const toRowIndex = (arrayIndex) =>
+    arrayIndex === null || arrayIndex === undefined ? null : rows[arrayIndex]?.rowIndex ?? null;
+  const vaRowIndexes = {
+    pocRowIndex: toRowIndex(va.pocRowIndex),
+    valRowIndex: toRowIndex(va.valRowIndex),
+    vahRowIndex: toRowIndex(va.vahRowIndex),
+  };
+  const volumeRowIndexes = {
+    volumePocRowIndex: toRowIndex(volumeStats.volumePocRowIndex),
+    volumeValRowIndex: toRowIndex(volumeStats.volumeValRowIndex),
+    volumeVahRowIndex: toRowIndex(volumeStats.volumeVahRowIndex),
+  };
   const singles = new Set();
   for (let i = 0; i < rows.length; i += 1) {
     if (rows[i].tpoCount !== 1) continue;
@@ -427,7 +512,9 @@ export function buildTpoSessionProfile(session, instrument, settings) {
     askVolume,
     tpoCount,
     ...va,
+    ...vaRowIndexes,
     ...volumeStats,
+    ...volumeRowIndexes,
     singlesRowIndices: singles,
     ib,
     or,

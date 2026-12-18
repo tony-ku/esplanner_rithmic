@@ -4,10 +4,20 @@ import {
   buildTpoProfiles,
   buildTpoSessionProfile,
   computeTpoValueArea,
+  computeTpoViewport,
   computeVolumeProfileRows,
   letterForBracket,
+  TPO_LETTER_MIN_ROW_HEIGHT,
+  TPO_MIN_ROW_HEIGHT,
 } from '../../public/tpo-core.js';
-import { normalizeSettings, loadSettings, saveSettings, SETTINGS_STORAGE_KEY, DEFAULT_SETTINGS } from '../../public/settings-core.js';
+import {
+  normalizeSettings,
+  loadSettings,
+  saveSettings,
+  SETTINGS_STORAGE_KEY,
+  SETTINGS_VERSION,
+  DEFAULT_SETTINGS,
+} from '../../public/settings-core.js';
 
 const instrument = { tickSize: 0.25, pricePrecision: 2 };
 
@@ -114,7 +124,7 @@ test('TPO profile letter granularity 1, 2 and 4 ticks groups rows and counts a b
       sessionEndMs: sessionStartMs + 7.5 * 3600_000,
     },
   ];
-  const settings1 = normalizeSettings(null).tpo;
+  const settings1 = normalizeSettings({ tpo: { letterTicks: 1 } }).tpo;
   const p1 = buildTpoSessionProfile(
     {
       sessionKey: 'rth:2023-11-14',
@@ -141,6 +151,14 @@ test('TPO profile letter granularity 1, 2 and 4 ticks groups rows and counts a b
   assert.equal(row10025.volume, 8); // 4 + 4 from both brackets
   assert.equal(p1.rows.find((row) => row.price === 100.5).tpoCount, 0);
   assert.equal(p1.tpoCount, 4);
+  // Profile POC/VA indices are actual rowIndex values (not array positions)
+  // so renderers can map them directly onto price rows.
+  const pocRow = p1.rows.find((row) => row.rowIndex === p1.pocRowIndex);
+  const valRow = p1.rows.find((row) => row.rowIndex === p1.valRowIndex);
+  const vahRow = p1.rows.find((row) => row.rowIndex === p1.vahRowIndex);
+  assert.equal(pocRow?.price, p1.pocPrice);
+  assert.equal(valRow?.price, p1.val);
+  assert.equal(vahRow?.price, p1.vah);
 
   const settings4 = normalizeSettings({ tpo: { letterTicks: 4 } }).tpo;
   const p4 = buildTpoSessionProfile(
@@ -218,7 +236,11 @@ test('TPO singles require at least one 2+ TPO row above and below; IB/OR use tru
       [100.75, 1, 0],
     ], { open: 100, high: 100, low: 100, close: 100 }),
   ];
-  const profile = buildTpoSessionProfile({ ...base, minutes }, instrument, normalizeSettings(null).tpo);
+  const profile = buildTpoSessionProfile(
+    { ...base, minutes },
+    instrument,
+    normalizeSettings({ tpo: { letterTicks: 1 } }).tpo,
+  );
   const counts = Object.fromEntries(profile.rows.map((row) => [row.price, row.tpoCount]));
   assert.equal(counts[99.75], 1);
   assert.equal(counts[100], 2);
@@ -232,6 +254,86 @@ test('TPO singles require at least one 2+ TPO row above and below; IB/OR use tru
   assert.deepEqual(profile.or, { high: 101, low: 99.75 });
   assert.equal(profile.high, 101);
   assert.equal(profile.low, 99.75);
+});
+
+test('computeTpoViewport keeps letters readable and scrolls instead of shrinking', () => {
+  // 500 rows in 700px would be 1.4px/row if fitted: must keep readable
+  // letters, become scrollable, and center around the anchor row.
+  const letters = computeTpoViewport({
+    minRow: 3000,
+    maxRow: 3499,
+    plotHeight: 700,
+    plotTop: 42,
+    zoomPx: null,
+    displayMode: 'letters',
+    topRow: null,
+    anchorRow: 3300,
+  });
+  assert.equal(letters.pxPerRow, TPO_LETTER_MIN_ROW_HEIGHT);
+  assert.equal(letters.overflow, true);
+  assert.equal(letters.gridTop, 42);
+  assert.ok(letters.topRow > 3300 && letters.topRow <= 3499);
+  assert.ok(letters.visibleMinRow >= 3000);
+  assert.ok(letters.visibleMinRow < 3300);
+  // Initial view stays within chart bounds.
+  const clampedTop = computeTpoViewport({
+    minRow: 3000,
+    maxRow: 3499,
+    plotHeight: 700,
+    plotTop: 42,
+    displayMode: 'letters',
+    topRow: 99999,
+    anchorRow: 3300,
+  });
+  assert.equal(clampedTop.topRow, 3499);
+  // Few rows fit -> all shown, centered and capped at 36px.
+  const small = computeTpoViewport({
+    minRow: 100,
+    maxRow: 104,
+    plotHeight: 700,
+    plotTop: 42,
+    displayMode: 'letters',
+    anchorRow: 104,
+  });
+  assert.equal(small.overflow, false);
+  assert.equal(small.pxPerRow, 36);
+  assert.equal(small.topRow, 104);
+  assert.ok(small.gridTop > 42);
+  // Blocks mode can fit more rows before scrolling.
+  const blocks = computeTpoViewport({
+    minRow: 0,
+    maxRow: 109,
+    plotHeight: 700,
+    plotTop: 42,
+    displayMode: 'blocks',
+    anchorRow: 109,
+  });
+  assert.ok(blocks.pxPerRow >= 6 && blocks.pxPerRow < 7);
+  assert.equal(blocks.overflow, false);
+  const tooManyBlocks = computeTpoViewport({
+    minRow: 0,
+    maxRow: 139,
+    plotHeight: 700,
+    plotTop: 42,
+    displayMode: 'blocks',
+    anchorRow: 139,
+  });
+  assert.equal(tooManyBlocks.pxPerRow, 6);
+  assert.equal(tooManyBlocks.overflow, true);
+  // Manual zoom clamps to the minimum zoom height.
+  const zoomed = computeTpoViewport({
+    minRow: 0,
+    maxRow: 500,
+    plotHeight: 700,
+    plotTop: 42,
+    zoomPx: 0.2,
+    displayMode: 'letters',
+    topRow: 400,
+    anchorRow: 500,
+  });
+  assert.equal(zoomed.pxPerRow, TPO_MIN_ROW_HEIGHT);
+  assert.equal(zoomed.overflow, true);
+  assert.equal(zoomed.topRow, 400);
 });
 
 test('buildTpoProfiles filters sessions and honors maxSessions', () => {
@@ -256,9 +358,13 @@ test('buildTpoProfiles filters sessions and honors maxSessions', () => {
       sessionEndMs: startMs + 32.5 * 3600_000,
     });
   }
-  const all = buildTpoProfiles(minutes, instrument, normalizeSettings(null).tpo);
+  const all = buildTpoProfiles(minutes, instrument, normalizeSettings({ tpo: { maxSessions: 6 } }).tpo);
   assert.equal(all.length, 6);
-  const rth = buildTpoProfiles(minutes, instrument, normalizeSettings({ tpo: { sessions: 'rth' } }).tpo);
+  const rth = buildTpoProfiles(
+    minutes,
+    instrument,
+    normalizeSettings({ tpo: { sessions: 'rth', maxSessions: 6 } }).tpo,
+  );
   assert.equal(rth.length, 3);
   assert.ok(rth.every((profile) => profile.sessionKind === 'rth'));
   const limited = buildTpoProfiles(minutes, instrument, normalizeSettings({ tpo: { maxSessions: 2 } }).tpo);
@@ -282,6 +388,29 @@ test('settings normalization and localStorage persistence', () => {
   assert.equal(normalized.footprint.source, 'rotation');
   assert.equal(normalized.footprint.historySessions, 2);
   assert.equal(normalized.footprint.rightMarginBars, DEFAULT_SETTINGS.footprint.rightMarginBars);
+  assert.equal(normalized.version, SETTINGS_VERSION);
+  assert.equal(normalized.tpo.maxSessions, DEFAULT_SETTINGS.tpo.maxSessions);
+  assert.equal(normalized.tpo.maxSessions, 2);
+  assert.equal(DEFAULT_SETTINGS.tpo.letterTicks, 4);
+  // Legacy stored settings migrate the old unreadable TPO defaults while
+  // preserving explicit non-legacy choices.
+  const legacyStore = {
+    getItem: () => JSON.stringify({ tpo: { maxSessions: 6, letterTicks: 1, bracketMinutes: 15 }, footprint: { rotationTicks: 7 } }),
+    setItem: () => {},
+  };
+  const migrated = loadSettings(legacyStore);
+  assert.equal(migrated.tpo.maxSessions, 2);
+  assert.equal(migrated.tpo.letterTicks, 4);
+  assert.equal(migrated.tpo.bracketMinutes, 15);
+  assert.equal(migrated.footprint.rotationTicks, 7);
+  const explicitStore = {
+    getItem: () =>
+      JSON.stringify({ version: SETTINGS_VERSION, tpo: { maxSessions: 6, letterTicks: 1 } }),
+    setItem: () => {},
+  };
+  const explicit = loadSettings(explicitStore);
+  assert.equal(explicit.tpo.maxSessions, 6);
+  assert.equal(explicit.tpo.letterTicks, 1);
   assert.equal(normalized.tpo.letterTicks, 2);
   assert.equal(normalized.tpo.valueAreaPercent, 70);
   assert.equal(normalized.tpo.sessions, 'evening');

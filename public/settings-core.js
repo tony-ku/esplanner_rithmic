@@ -1,8 +1,10 @@
 // Pure settings schema, defaults and validation shared by the UI and Node tests.
 
 export const SETTINGS_STORAGE_KEY = 'rithmic-chart-settings-v1';
+export const SETTINGS_VERSION = 2;
 
 export const DEFAULT_SETTINGS = {
+  version: SETTINGS_VERSION,
   footprint: {
     source: 'rotation',
     rotationTicks: 4,
@@ -23,9 +25,9 @@ export const DEFAULT_SETTINGS = {
   },
   tpo: {
     sessions: 'all',
-    maxSessions: 6,
+    maxSessions: 2,
     bracketMinutes: 30,
-    letterTicks: 1,
+    letterTicks: 4,
     display: 'letters',
     splitColumns: false,
     colorMode: 'bracket',
@@ -72,6 +74,7 @@ export function normalizeSettings(raw) {
   const fp = DEFAULT_SETTINGS.footprint;
   const tpo = DEFAULT_SETTINGS.tpo;
   return {
+    version: SETTINGS_VERSION,
     footprint: {
       source: oneOf(fpIn.source, fp.source, ['rotation', 'rithmic']),
       rotationTicks: intIn(fpIn.rotationTicks, fp.rotationTicks, 1, 200),
@@ -118,7 +121,18 @@ export function loadSettings(storage) {
   try {
     const raw = storage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return normalizeSettings(null);
-    return normalizeSettings(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return normalizeSettings(null);
+    if (parsed.version === undefined || Number(parsed.version) < SETTINGS_VERSION) {
+      // Migrate legacy defaults that made TPO unreadable (6 sessions at 1 tick
+      // per row). Keep any non-default footprint/TPO choices.
+      const tpo =
+        parsed.tpo && typeof parsed.tpo === 'object' ? { ...parsed.tpo } : {};
+      if (tpo.maxSessions === undefined || Number(tpo.maxSessions) === 6) tpo.maxSessions = 2;
+      if (tpo.letterTicks === undefined || Number(tpo.letterTicks) === 1) tpo.letterTicks = 4;
+      return normalizeSettings({ ...parsed, tpo, version: SETTINGS_VERSION });
+    }
+    return normalizeSettings(parsed);
   } catch {
     return normalizeSettings(null);
   }

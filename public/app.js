@@ -1134,6 +1134,12 @@ async function loadTpoData() {
   }
 }
 
+function updateTpoLivePrice() {
+  if (state.mode !== 'tpo' || !tpoRenderer) return;
+  const view = currentQuoteView();
+  tpoRenderer.setLivePrice(view.lastPrice, state.lastTrade?.eventTimeMs ?? null);
+}
+
 function recomputeTpoProfiles() {
   if (!tpoRenderer) return;
   const minutes = [...state.tpo.minutesByTime.values()].sort((a, b) => a.time - b.time);
@@ -1147,6 +1153,7 @@ function recomputeTpoProfiles() {
     settings: state.settings,
     status: { loading: state.tpo.loading, error: state.tpo.error },
   });
+  updateTpoLivePrice();
   updateOverlays();
   applyBarPeriodNote();
 }
@@ -1240,6 +1247,7 @@ function applyStatePayload(payload) {
   updateLastBar();
   updatePriceLine();
   applyValueArea();
+  updateTpoLivePrice();
   renderQuoteAndStatus();
 }
 
@@ -1267,6 +1275,7 @@ function handleSnapshot(snapshot) {
   resetBars(snapshot.bars || []);
   updatePriceLine();
   applyValueArea();
+  updateTpoLivePrice();
   renderQuoteAndStatus();
   if (state.mode === 'footprint') loadFootprintData();
   else if (state.mode === 'tpo') loadTpoData();
