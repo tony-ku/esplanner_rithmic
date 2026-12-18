@@ -92,6 +92,8 @@ export interface RProtocolProviderOptions {
   historyMaxPages?: number;
   historyWaitMs?: number;
   liveTimeBars?: boolean;
+  /** Internal/test hint: a 207 page at/above this size is treated as capped. */
+  tickReplayPageHint?: number;
 }
 
 interface ReplayCollector {
@@ -540,6 +542,47 @@ export class RProtocolProvider implements MarketDataProvider {
       };
     }
   }
+  private async requestFootprintTickBatch(
+    symbol: string,
+    exchange: string,
+    requestFromSec: number,
+    requestToSec: number,
+    minTimeMs: number,
+    maxTimeMsExclusive: number,
+  ): Promise<FootprintTick[]> {
+    const ticks: FootprintTick[] = [];
+    await this.requestStreamReplay(
+      'tick',
+      'RequestTickBarReplay',
+      // Do NOT set user_max_count here: Rithmic treats it as a hard cap on
+      // returned ticks and terminates successfully at the cap (silently
+      // truncating the tape). The server's own truncation notice/resume flow
+      // handles its internal limits; loadFootprintTicks below also pages by
+      // time when the server caps a response without a notice.
+      buildTickBarReplayPayload({
+        symbol,
+        exchange,
+        fromSec: requestFromSec,
+        toSec: requestToSec,
+        resumeBars: true,
+      }),
+      (message) => {
+        const print = decodeTickBarReplay(message);
+        if (!print) return;
+        if (print.timeMs < minTimeMs || print.timeMs >= maxTimeMsExclusive) return;
+        ticks.push({
+          timeMs: print.timeMs,
+          price: print.price,
+          size: print.size,
+          bidVolume: print.bidVolume,
+          askVolume: print.askVolume,
+        });
+      },
+      30000,
+    );
+    return ticks;
+  }
+
   /** Streaming 1-trade tick replay used for price-rotation footprint bars. */
   async loadFootprintTicks(request: FootprintTicksRequest): Promise<FootprintTicksResult> {
     const symbol = request.symbol.toUpperCase();
@@ -555,28 +598,105 @@ export class RProtocolProvider implements MarketDataProvider {
         throw new ProviderException('HISTORY_NOT_READY', 'History Plant is not ready for footprint ticks', true);
       }
     }
-    const ticks: FootprintTick[] = [];
+    const startedMs = Date.now();
     const minMs = fromSec * 1000;
-    const maxMs = (toSec + 1) * 1000 - 1;
-    await this.requestStreamReplay(
-      'tick',
-      'RequestTickBarReplay',
-      buildTickBarReplayPayload({ symbol, exchange, fromSec, toSec, resumeBars: true }),
-      (message) => {
-        const print = decodeTickBarReplay(message);
-        if (!print) return;
-        if (print.timeMs < minMs || print.timeMs > maxMs) return;
-        ticks.push({
-          timeMs: print.timeMs,
-          price: print.price,
-          size: print.size,
-          bidVolume: print.bidVolume,
-          askVolume: print.askVolume,
-        });
-      },
-      30000,
+    const maxMsExclusive = (toSec + 1) * 1000;
+    const capHint = Math.max(1, this.opts.tickReplayPageHint ?? 9000);
+    const maxPages = 80;
+    const pages: FootprintTick[][] = [];
+    let pageCount = 0;
+    let complete = true;
+
+    const firstBatch = await this.requestFootprintTickBatch(
+      symbol,
+      exchange,
+      fromSec,
+      toSec,
+      minMs,
+      maxMsExclusive,
     );
-    return { ticks, complete: true, pages: 1 };
+    pageCount += 1;
+    if (firstBatch.length > 0) {
+      pages.push(firstBatch);
+      let earliestMs = firstBatch[0].timeMs;
+      let latestMs = firstBatch[0].timeMs;
+      for (const tick of firstBatch) {
+        if (tick.timeMs < earliestMs) earliestMs = tick.timeMs;
+        if (tick.timeMs > latestMs) latestMs = tick.timeMs;
+      }
+      // If a server silently caps a replay at N ticks without a truncation
+      // notice, detect it by page size and continue fetching the missing time
+      // range (newest-first or oldest-first depending on what came back).
+      if (firstBatch.length >= capHint) {
+        const headGap = earliestMs - minMs;
+        const tailGap = maxMsExclusive - 1 - latestMs;
+        if (headGap > 1000 || tailGap > 1000) {
+          if (tailGap <= headGap) {
+          // Server returned the newest N ticks up to finish_index: page backwards.
+          let cutoffMs = earliestMs;
+          while (pageCount < maxPages) {
+            const nextToSec = Math.floor((cutoffMs - 1) / 1000);
+            if (nextToSec < fromSec) break;
+            const batch = await this.requestFootprintTickBatch(
+              symbol,
+              exchange,
+              fromSec,
+              nextToSec,
+              minMs,
+              cutoffMs,
+            );
+            pageCount += 1;
+            if (batch.length === 0) break;
+            pages.push(batch);
+            let pageEarliest = batch[0].timeMs;
+            for (const tick of batch) if (tick.timeMs < pageEarliest) pageEarliest = tick.timeMs;
+            if (pageEarliest <= minMs) break;
+            if (pageEarliest >= cutoffMs) break;
+            cutoffMs = pageEarliest;
+          }
+          } else {
+            // Server returned the oldest N ticks from start_index: page forwards.
+            let startMs = latestMs + 1;
+            while (pageCount < maxPages) {
+              const nextFromSec = Math.max(fromSec, Math.floor(startMs / 1000));
+              if (nextFromSec > toSec) break;
+              const batch = await this.requestFootprintTickBatch(
+                symbol,
+                exchange,
+                nextFromSec,
+                toSec,
+                startMs,
+                maxMsExclusive,
+              );
+              pageCount += 1;
+              if (batch.length === 0) break;
+              pages.push(batch);
+              let pageLatest = batch[0].timeMs;
+              for (const tick of batch) if (tick.timeMs > pageLatest) pageLatest = tick.timeMs;
+              if (pageLatest >= maxMsExclusive - 1) break;
+              if (pageLatest < startMs) break;
+              startMs = pageLatest + 1;
+            }
+          }
+        }
+      }
+      if (pageCount >= maxPages) complete = false;
+    }
+
+    const ticks = pages
+      .slice()
+      .reverse()
+      .flat()
+      .sort((a, b) => a.timeMs - b.timeMs);
+    this.logger.info('Footprint tick replay complete', {
+      fromSec,
+      toSec,
+      ticks: ticks.length,
+      pages: pageCount,
+      complete,
+      durationMs: Date.now() - startedMs,
+    });
+    return { ticks, complete, pages: pageCount };
   }
 
   private profileTickSize(): number {

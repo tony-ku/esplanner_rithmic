@@ -275,6 +275,7 @@ test('RotationFootprintService loads tick tape lazily, buffers live trades at cu
     tick(T0 - 1000, 5000.5, 2),
   ];
   const logger = createLogger('error');
+  let sleepCalls = 0;
   const service = new RotationFootprintService(provider, {
     historyHours: 48,
     logger,
@@ -287,7 +288,9 @@ test('RotationFootprintService loads tick tape lazily, buffers live trades at cu
       source: 'rprotocol',
     }),
     now: () => nowMs,
-    sleep: async () => {},
+    sleep: async () => {
+      sleepCalls += 1;
+    },
   });
   // A live trade arrives while loading (after cutoff second boundary).
   // 4998.50 is 9 ticks below the tape high of 5000.75 -> starts a down bar.
@@ -296,7 +299,17 @@ test('RotationFootprintService loads tick tape lazily, buffers live trades at cu
   service.applyTrade(afterCutoffTrade);
   const result = await pending;
   assert.equal(provider.requests.length, 1);
+  // No wait-for-cutoff-second: replay ends at the last already-closed second
+  // and the default history scope is the current session only.
+  assert.equal(sleepCalls, 0);
+  const sessionStartSec = Math.floor(ctWallTimeToEpochMs(2025, 6, 16, 8, 30) / 1000);
+  assert.equal(provider.requests[0].toSec, cutoffSec - 1);
+  assert.equal(provider.requests[0].fromSec, sessionStartSec - 900);
   assert.equal(result.status.state, 'ready');
+  assert.equal(result.status.sessionsRequested, 1);
+  assert.equal(result.status.coverageFromSec, sessionStartSec);
+  assert.equal(result.status.coverageToSec, cutoffSec - 1);
+  assert.ok(Number.isFinite(result.status.loadMs));
   assert.equal(result.bars.length, 2);
   const firstBar = result.bars[0];
   assert.equal(firstBar.rotationTicks, 4);
@@ -326,6 +339,74 @@ test('RotationFootprintService loads tick tape lazily, buffers live trades at cu
   const rithmic = await service.getBars(4, 'rithmic');
   assert.equal(rithmic.source, 'rithmic');
   assert.equal(provider.requests.length, 1);
+
+  // Asking for more sessions reloads an earlier range once; going back to one
+  // session reuses the wider cached tape.
+  const twoSessions = await service.getBars(4, 'rotation', 2);
+  assert.equal(provider.requests.length, 2);
+  assert.ok(provider.requests[1].fromSec < provider.requests[0].fromSec);
+  assert.equal(twoSessions.status.sessionsRequested, 2);
+  assert.ok(twoSessions.status.coverageFromSec <= result.status.coverageFromSec);
+  const backToOne = await service.getBars(4, 'rotation', 1);
+  assert.equal(provider.requests.length, 2);
+  assert.equal(backToOne.status.sessionsRequested, 1);
+});
+
+test('RotationFootprintService automatically retries failed history replay while keeping live bars', async () => {
+  const provider = new MockTapeProvider(true);
+  provider.fail = true;
+  provider.ticks = [
+    tick(T0 - 4000, 5000, 2),
+    tick(T0 - 3000, 5000.25, 2),
+    tick(T0 - 2000, 5000.5, 2),
+  ];
+  const nowMs = T0 + 600_000;
+  const service = new RotationFootprintService(provider, {
+    historyHours: 48,
+    logger: createLogger('error'),
+    getInstrument: () => ({
+      symbol: 'ESH7',
+      exchange: 'CME',
+      displaySymbol: 'ESH7',
+      tickSize: TICK,
+      pricePrecision: 2,
+      source: 'rprotocol',
+    }),
+    now: () => nowMs,
+    retryBaseMs: 50,
+  });
+  const events: any[] = [];
+  service.setOnEvent((event) => events.push(event));
+  const first = await service.getBars(4, 'rotation');
+  assert.equal(first.status.state, 'error');
+  assert.equal(first.bars.length, 0);
+  assert.equal(first.status.retrying, true);
+
+  // While history is unavailable, live prints still form bars.
+  service.applyTrade(makeTrade((Math.floor(nowMs / 1000) + 1) * 1000 + 50, 5001, 1));
+  const live = await service.getBars(4, 'rotation');
+  assert.equal(live.bars.length, 1);
+  assert.equal(live.bars[0].open, 5001);
+
+  // The background retry succeeds and replaces the live-only display with the
+  // historical tape, emitting a reset so subscribed clients refetch.
+  provider.fail = false;
+  const deadline = Date.now() + 1000;
+  let recovered: any = null;
+  while (Date.now() < deadline) {
+    const current = await service.getBars(4, 'rotation');
+    if (current.status.state === 'ready') {
+      recovered = current;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(recovered);
+  assert.equal(recovered.status.retrying, undefined);
+  assert.ok(provider.requests.length >= 2);
+  assert.ok(recovered.bars.some((bar: any) => bar.open === 5000));
+  assert.ok(events.some((event) => event.type === 'reset'));
+  await service.getBars(4, 'rotation');
 });
 
 test('RotationFootprintService falls back to live-only when replay fails or provider has no history', async () => {

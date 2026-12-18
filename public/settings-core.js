@@ -6,7 +6,9 @@ export const DEFAULT_SETTINGS = {
   footprint: {
     source: 'rotation',
     rotationTicks: 4,
+    historySessions: 1,
     ticksPerRow: 1,
+    rightMarginBars: 2,
     showProfile: true,
     profileColor: 'bidAsk',
     textColor: 'bidAsk',
@@ -73,7 +75,9 @@ export function normalizeSettings(raw) {
     footprint: {
       source: oneOf(fpIn.source, fp.source, ['rotation', 'rithmic']),
       rotationTicks: intIn(fpIn.rotationTicks, fp.rotationTicks, 1, 200),
+      historySessions: oneOf(Number(fpIn.historySessions), fp.historySessions, [1, 2, 3, 6]),
       ticksPerRow: oneOf(Number(fpIn.ticksPerRow), fp.ticksPerRow, [1, 2, 4, 8]),
+      rightMarginBars: intIn(fpIn.rightMarginBars, fp.rightMarginBars, 0, 8),
       showProfile: bool(fpIn.showProfile, fp.showProfile),
       profileColor: oneOf(fpIn.profileColor, fp.profileColor, ['bidAsk', 'strongSide', 'imbalance', 'volume']),
       textColor: oneOf(fpIn.textColor, fp.textColor, ['bidAsk', 'strongSide', 'imbalance', 'mono']),

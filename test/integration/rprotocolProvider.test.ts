@@ -764,6 +764,143 @@ test('truncated tick replay sends RequestResumeBars with request_key and continu
   assert.equal(resumeMsg?.message?.request_key, 'rk-77');
 });
 
+test('loadFootprintTicks requests the full tick range without user_max_count', async (t) => {
+  const base = 1_790_000_040;
+  const seen: Array<Record<string, unknown>> = [];
+  const server = new FakeRithmicServer({
+    tickReplayFrames: (request, id) => {
+      seen.push(request);
+      assert.equal(request.start_index, base - 900);
+      assert.equal(request.finish_index, base + 5);
+      assert.equal('user_max_count' in request, false);
+      return [
+        tickPrintFrame(base + 1, 0, 7010, 4, id, 's1'),
+        tickPrintFrame(base + 2, 0, 7010.25, 2, id, 's2'),
+        terminalFrame(id),
+      ];
+    },
+  });
+  await server.start();
+  t.after(async () => {
+    await server.close();
+  });
+  const provider = makeProvider(server);
+  t.after(async () => {
+    await provider.stop();
+  });
+  await provider.start();
+  const result = await provider.loadFootprintTicks({
+    symbol: 'ESH7',
+    exchange: 'CME',
+    fromSec: base - 900,
+    toSec: base + 5,
+  });
+  assert.equal(seen.length, 1);
+  assert.deepEqual(
+    result.ticks.map((tick) => [tick.price, tick.size, tick.askVolume]),
+    [
+      [7010, 4, 4],
+      [7010.25, 2, 2],
+    ],
+  );
+});
+
+test('loadFootprintTicks pages backwards when Rithmic silently caps a tick replay', async (t) => {
+  const base = 1_790_000_040;
+  const prints = [
+    { sec: base + 20, price: 7020, size: 1 },
+    { sec: base + 40, price: 7021, size: 2 },
+    { sec: base + 60, price: 7022, size: 3 },
+    { sec: base + 80, price: 7023, size: 4 },
+    { sec: base + 99, price: 7024, size: 5 },
+  ];
+  const requests: Array<{ start?: number; finish?: number }> = [];
+  const server = new FakeRithmicServer({
+    tickReplayFrames: (request, id) => {
+      requests.push({ start: Number(request.start_index), finish: Number(request.finish_index) });
+      const start = Number(request.start_index);
+      const finish = Number(request.finish_index);
+      // Emulate a server that caps at 2 newest prints in the requested window.
+      const matching = prints.filter((print) => print.sec >= start && print.sec <= finish).slice(-2);
+      return [
+        ...matching.map((print, index) =>
+          tickPrintFrame(print.sec, 0, print.price, print.size, id, `p${index}-${print.sec}`),
+        ),
+        terminalFrame(id),
+      ];
+    },
+  });
+  await server.start();
+  t.after(async () => {
+    await server.close();
+  });
+  const provider = makeProvider(server, { tickReplayPageHint: 2 });
+  t.after(async () => {
+    await provider.stop();
+  });
+  await provider.start();
+  const result = await provider.loadFootprintTicks({
+    symbol: 'ESH7',
+    exchange: 'CME',
+    fromSec: base,
+    toSec: base + 100,
+  });
+  assert.ok(result.pages > 1);
+  assert.ok(requests.length > 1);
+  // Every requested page moves the finish boundary earlier.
+  for (let i = 1; i < requests.length; i += 1) {
+    assert.ok(Number(requests[i].finish) < Number(requests[i - 1].finish));
+  }
+  assert.deepEqual(
+    result.ticks.map((tick) => [Math.floor(tick.timeMs / 1000), tick.price, tick.size]),
+    prints.map((print) => [print.sec, print.price, print.size]),
+  );
+  assert.equal(result.complete, true);
+});
+
+test('loadFootprintTicks pages forwards when a capped replay returns the oldest ticks', async (t) => {
+  const base = 1_790_000_040;
+  const prints = [20, 40, 60, 80, 99].map((offset, index) => ({
+    sec: base + offset,
+    price: 7030 + index,
+    size: index + 1,
+  }));
+  const server = new FakeRithmicServer({
+    tickReplayFrames: (request, id) => {
+      const start = Number(request.start_index);
+      const finish = Number(request.finish_index);
+      const matching = prints.filter((print) => print.sec >= start && print.sec <= finish).slice(0, 2);
+      return [
+        ...matching.map((print, index) =>
+          tickPrintFrame(print.sec, 0, print.price, print.size, id, `f${index}-${print.sec}`),
+        ),
+        terminalFrame(id),
+      ];
+    },
+  });
+  await server.start();
+  t.after(async () => {
+    await server.close();
+  });
+  const provider = makeProvider(server, { tickReplayPageHint: 2 });
+  t.after(async () => {
+    await provider.stop();
+  });
+  await provider.start();
+  const result = await provider.loadFootprintTicks({
+    symbol: 'ESH7',
+    exchange: 'CME',
+    fromSec: base,
+    toSec: base + 100,
+  });
+  assert.ok(result.pages > 1);
+  assert.deepEqual(
+    result.ticks.map((tick) => [Math.floor(tick.timeMs / 1000), tick.price, tick.size]),
+    prints.map((print) => [print.sec, print.price, print.size]),
+  );
+  assert.equal(result.complete, true);
+});
+
 test('front-month mode resolves via template 113 before reference data and subscription', async (t) => {
   const minuteStart = Math.floor(Date.now() / 60_000) * 60;
   const server = new FakeRithmicServer({
