@@ -1,13 +1,21 @@
 // Dedicated canvas renderer for TPO / Market Profile charts.
+// Readable letter/block row heights are preserved with vertical scroll/zoom
+// instead of shrinking whole multi-session price ranges into thin stripes.
 
 import { formatCT, formatPriceValue, formatVolume } from './chart-core.js';
-import { letterForBracket, priceToTicks } from './tpo-core.js';
+import {
+  computeTpoViewport,
+  letterForBracket,
+  priceToTicks,
+  TPO_MIN_ROW_HEIGHT,
+} from './tpo-core.js';
 
 const COLORS = {
   bg: '#150a24',
   grid: 'rgba(42, 22, 63, 0.75)',
   border: '#4a2352',
   text: '#c9a0ff',
+  bright: '#e8e0f2',
   dim: '#7d6b98',
   amber: '#ffd400',
   violet: '#9d7bff',
@@ -49,7 +57,13 @@ export class TpoChart {
     this.instrument = null;
     this.settings = null;
     this.status = null;
+    this.lastPrice = null;
+    this.lastTradeTimeMs = null;
     this.scrollX = 0;
+    this.scrollPx = 0;
+    this.zoomPx = null;
+    this.topRow = null;
+    this.viewSignature = '';
     this.layout = null;
     this.hover = null;
     this.dragging = null;
@@ -59,10 +73,7 @@ export class TpoChart {
     this._onPointerUp = (e) => this.handlePointerUp(e);
     this._onPointerLeave = () => this.handlePointerLeave();
     this._onWheel = (e) => this.handleWheel(e);
-    this._onDblClick = () => {
-      this.scrollX = 0;
-      this.render();
-    };
+    this._onDblClick = () => this.resetView();
     canvas.addEventListener('pointerdown', this._onPointerDown);
     canvas.addEventListener('pointermove', this._onPointerMove);
     canvas.addEventListener('pointerup', this._onPointerUp);
@@ -83,19 +94,43 @@ export class TpoChart {
     canvas.removeEventListener('dblclick', this._onDblClick);
   }
 
+  resetView() {
+    this.scrollX = 0;
+    this.scrollPx = 0;
+    this.zoomPx = null;
+    this.topRow = null;
+    this.render();
+  }
+
   setData({ profiles, instrument, settings, status }) {
-    const previousKeys = this.profiles.map((profile) => profile.sessionKey).join('|');
     this.profiles = Array.isArray(profiles) ? profiles : [];
-    const nextKeys = this.profiles.map((profile) => profile.sessionKey).join('|');
     this.instrument = instrument ?? this.instrument;
     this.settings = settings ?? this.settings;
     this.status = status ?? this.status;
-    if (previousKeys !== nextKeys) this.scrollX = 0;
+    const tpo = this.settings?.tpo ?? {};
+    const signature = `${this.profiles.map((profile) => profile.sessionKey).join('|')}|${tpo.letterTicks}|${tpo.display}`;
+    if (signature !== this.viewSignature) {
+      this.viewSignature = signature;
+      this.scrollX = 0;
+      this.scrollPx = 0;
+      this.zoomPx = null;
+      this.topRow = null;
+    }
     this.render();
   }
 
   setStatus(status) {
     this.status = status;
+  }
+
+  setLivePrice(price, timeMs = null) {
+    const numeric = Number(price);
+    const nextPrice = Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+    const nextTime = Number.isFinite(Number(timeMs)) ? Number(timeMs) : null;
+    if (nextPrice === this.lastPrice && nextTime === this.lastTradeTimeMs) return;
+    this.lastPrice = nextPrice;
+    this.lastTradeTimeMs = nextTime;
+    this.render();
   }
 
   tickSize() {
@@ -129,16 +164,18 @@ export class TpoChart {
 
     const settings = this.settings?.tpo ?? {};
     const tickSize = this.tickSize();
+    const precision = this.precision();
     const letterTicks = Math.max(1, Number(settings.letterTicks) || 1);
-    const axisWidth = 66;
-    const plotLeft = 10;
+    const axisWidth = 76;
+    const plotLeft = 12;
     const plotRight = cssWidth - axisWidth;
-    const headerHeight = 34;
-    const footerHeight = 26;
+    const headerHeight = 46;
+    const footerHeight = 32;
     const plotTop = headerHeight;
     const plotBottom = cssHeight - footerHeight;
     const plotWidth = plotRight - plotLeft;
     const plotHeight = plotBottom - plotTop;
+
     if (!this.profiles.length || plotWidth < 40 || plotHeight < 40) {
       this.layout = null;
       ctx.fillStyle = COLORS.text;
@@ -151,45 +188,126 @@ export class TpoChart {
 
     let minRow = null;
     let maxRow = null;
+    const allRowIndexes = [];
     for (const profile of this.profiles) {
       for (const row of profile.rows) {
         if (minRow === null || row.rowIndex < minRow) minRow = row.rowIndex;
         if (maxRow === null || row.rowIndex > maxRow) maxRow = row.rowIndex;
+        if (row.tpoCount > 0) allRowIndexes.push(row.rowIndex);
       }
     }
     if (minRow === null || maxRow === null) {
       this.layout = null;
       return;
     }
-    const rowCount = maxRow - minRow + 1;
-    const rowHeight = plotHeight / rowCount;
-    const tickPx = rowHeight / letterTicks;
-    const topBoundaryTick = (maxRow + 1) * letterTicks;
-    const yForTick = (tick) => plotTop + (topBoundaryTick - (tick + 0.5)) * tickPx;
-    const rowY = (rowIndex) => yForTick(rowIndex * letterTicks + (letterTicks - 1) / 2);
 
-    const cellWidth = 11;
-    const profileGap = 18;
-    const volumeBarsWidth = settings.showVolumeBars ? 54 : 0;
-    const volumeGap = volumeBarsWidth > 0 ? 8 : 0;
+    const lastProfile = this.profiles[this.profiles.length - 1];
+    const anchorPrice =
+      Number.isFinite(Number(lastProfile.close)) && Number(lastProfile.close) > 0
+        ? Number(lastProfile.close)
+        : Number.isFinite(Number(lastProfile.pocPrice))
+          ? Number(lastProfile.pocPrice)
+          : null;
+    const anchorRow =
+      anchorPrice !== null
+        ? Math.floor(priceToTicks(anchorPrice, tickSize) / letterTicks)
+        : maxRow;
+
+    let viewport = computeTpoViewport({
+      minRow,
+      maxRow,
+      plotHeight,
+      plotTop,
+      zoomPx: this.zoomPx,
+      displayMode: settings.display ?? 'letters',
+      topRow: this.topRow,
+      anchorRow,
+    });
+    // Never show an entirely empty price window (e.g. the gap between two
+    // session ranges): snap the viewport to the nearest traded price row.
+    if (viewport.overflow && allRowIndexes.length > 0) {
+      const span = Math.max(1, Math.floor(plotHeight / viewport.pxPerRow));
+      const lowWindow = viewport.topRow - span + 1;
+      let hasData = false;
+      let nearestAbove = null;
+      let nearestBelow = null;
+      for (const idx of allRowIndexes) {
+        if (idx >= lowWindow && idx <= viewport.topRow) {
+          hasData = true;
+          break;
+        }
+        if (idx > viewport.topRow && (nearestAbove === null || idx < nearestAbove)) nearestAbove = idx;
+        if (idx < lowWindow && (nearestBelow === null || idx > nearestBelow)) nearestBelow = idx;
+      }
+      if (!hasData) {
+        const aboveDistance = nearestAbove === null ? Number.POSITIVE_INFINITY : nearestAbove - viewport.topRow;
+        const belowDistance = nearestBelow === null ? Number.POSITIVE_INFINITY : lowWindow - nearestBelow;
+        let snappedTop = null;
+        if (aboveDistance <= belowDistance && nearestAbove !== null) snappedTop = nearestAbove;
+        else if (nearestBelow !== null) snappedTop = nearestBelow + span - 1;
+        if (snappedTop !== null && snappedTop !== viewport.topRow) {
+          this.topRow = snappedTop;
+          this.scrollPx = 0;
+          viewport = computeTpoViewport({
+            minRow,
+            maxRow,
+            plotHeight,
+            plotTop,
+            zoomPx: this.zoomPx ?? viewport.pxPerRow,
+            displayMode: settings.display ?? 'letters',
+            topRow: this.topRow,
+            anchorRow,
+          });
+        }
+      }
+    }
+    // Freeze the initial overflow viewport once so live price updates do not
+    // keep recentering/shifting the chart while the user reads or scrolls it.
+    if (viewport.overflow && this.zoomPx === null && this.topRow === null) {
+      this.zoomPx = viewport.pxPerRow;
+      this.topRow = viewport.topRow;
+    }
+    const { pxPerRow, topRow, overflow, visibleMinRow } = viewport;
+    if (!overflow) this.scrollPx = 0;
+    else this.scrollPx = clamp(this.scrollPx, 0, Math.max(0, pxPerRow - 0.01));
+    const gridTop = viewport.gridTop - this.scrollPx;
+    const tickPx = pxPerRow / letterTicks;
+    const topBoundaryTick = (topRow + 1) * letterTicks;
+    const yForTick = (tick) => gridTop + (topBoundaryTick - (tick + 0.5)) * tickPx;
+    const rowY = (rowIndex) => gridTop + (topRow - rowIndex + 0.5) * pxPerRow;
+
+    const cellWidth = 15;
+    const volumeBarsWidth = settings.showVolumeBars ? 64 : 0;
+    const volumeGap = volumeBarsWidth > 0 ? 12 : 0;
     const colInfo = [];
-    let totalWidth = 0;
+    let sumWidths = 0;
     for (const profile of this.profiles) {
       let columnCount = 1;
       if (settings.splitColumns) {
         columnCount = Math.max(1, profile.bracketCount || 1);
       } else {
-        columnCount = 1;
         for (const row of profile.rows) {
           if (row.tpoCount > columnCount) columnCount = row.tpoCount;
         }
       }
       const bodyWidth = columnCount * cellWidth;
       const width = bodyWidth + volumeGap + volumeBarsWidth;
-      colInfo.push({ columnCount, bodyWidth, width, x: totalWidth });
-      totalWidth += width + profileGap;
+      colInfo.push({ columnCount, bodyWidth, width });
+      sumWidths += width;
     }
-    const maxScroll = Math.max(0, totalWidth - profileGap - plotWidth);
+    const baseGap = 24;
+    const spreadGap =
+      this.profiles.length > 1 && sumWidths < plotWidth
+        ? clamp((plotWidth - sumWidths) / this.profiles.length, baseGap, 150)
+        : baseGap;
+    const profileGap = spreadGap;
+    let cursorX = 0;
+    for (let i = 0; i < colInfo.length; i += 1) {
+      colInfo[i].x = cursorX;
+      cursorX += colInfo[i].width + profileGap;
+    }
+    const totalWidth = Math.max(0, cursorX - profileGap);
+    const maxScroll = Math.max(0, totalWidth - plotWidth);
     this.scrollX = clamp(this.scrollX, 0, maxScroll);
 
     this.layout = {
@@ -201,12 +319,16 @@ export class TpoChart {
       plotBottom,
       plotWidth,
       plotHeight,
-      rowHeight,
+      pxPerRow,
       minRow,
       maxRow,
+      topRow,
+      gridTop,
+      overflow,
+      visibleMinRow,
       letterTicks,
       tickSize,
-      precision: this.precision(),
+      precision,
       cellWidth,
       profileGap,
       volumeBarsWidth,
@@ -223,17 +345,20 @@ export class TpoChart {
     ctx.rect(plotLeft, plotTop, plotWidth, plotHeight);
     ctx.clip();
 
-    // Global horizontal price grid.
-    const labelEvery = Math.max(1, Math.ceil(10 / Math.max(1, rowHeight)));
-    for (let rowIndex = maxRow; rowIndex >= minRow; rowIndex -= 1) {
-      const y = rowY(rowIndex);
+    // Global horizontal price grid for visible rows.
+    const lowestVisible = Math.max(minRow, visibleMinRow - (this.scrollPx > 0 ? 1 : 0));
+    for (let rowIndex = topRow; rowIndex >= lowestVisible; rowIndex -= 1) {
+      const yTop = rowY(rowIndex) - pxPerRow / 2;
       ctx.strokeStyle = COLORS.grid;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(plotLeft, Math.round(y - rowHeight / 2) + 0.5);
-      ctx.lineTo(plotRight, Math.round(y - rowHeight / 2) + 0.5);
+      ctx.moveTo(plotLeft, Math.round(yTop) + 0.5);
+      ctx.lineTo(plotRight, Math.round(yTop) + 0.5);
       ctx.stroke();
-      void labelEvery;
+      if ((topRow - rowIndex) % 2 === 0 && pxPerRow >= 4) {
+        ctx.fillStyle = 'rgba(255,255,255,0.012)';
+        ctx.fillRect(plotLeft, yTop, plotWidth, pxPerRow);
+      }
     }
 
     const profileByX = [];
@@ -248,24 +373,29 @@ export class TpoChart {
       }
       const bodyX = x0;
       const volumeX = x0 + info.bodyWidth + volumeGap;
-      const rowMap = new Map(profile.rows.map((row) => [row.rowIndex, row]));
       const maxTpo = Math.max(1, ...profile.rows.map((row) => row.tpoCount));
       const maxVolume = Math.max(1, ...profile.rows.map((row) => row.volume));
       const profileColorMode = settings.colorMode ?? 'bracket';
 
-      // Value area band.
+      // Subtle column panel for clarity.
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.018)';
+      ctx.fillRect(bodyX, plotTop, info.width, plotHeight);
+
+      // Value area band (clipped to visible plot).
       if (settings.showVA && profile.valRowIndex !== null && profile.vahRowIndex !== null) {
-        const yTop = rowY(profile.vahRowIndex) - rowHeight / 2;
-        const yBottom = rowY(profile.valRowIndex) + rowHeight / 2;
-        ctx.fillStyle = COLORS.vaFill;
-        ctx.fillRect(bodyX, yTop, info.bodyWidth, yBottom - yTop);
+        const yTop = Math.max(plotTop, rowY(profile.vahRowIndex) - pxPerRow / 2);
+        const yBottom = Math.min(plotBottom, rowY(profile.valRowIndex) + pxPerRow / 2);
+        if (yBottom > yTop) {
+          ctx.fillStyle = COLORS.vaFill;
+          ctx.fillRect(bodyX, yTop, info.bodyWidth, yBottom - yTop);
+        }
       }
 
-      // Rows.
       for (const row of profile.rows) {
+        if (row.rowIndex > topRow) continue;
+        if (row.rowIndex < lowestVisible) continue;
         const y = rowY(row.rowIndex);
-        if (y < plotTop - rowHeight || y > plotBottom + rowHeight) continue;
-        const top = y - rowHeight / 2;
+        const top = y - pxPerRow / 2;
         const rowColor = (bracketIdx) => {
           if (profileColorMode === 'mono') return COLORS.text;
           if (profileColorMode === 'count') {
@@ -280,10 +410,24 @@ export class TpoChart {
           }
           return COLORS.palette[bracketIdx % COLORS.palette.length];
         };
+
+        // Value area row tint.
+        if (
+          settings.showVA &&
+          profile.valRowIndex !== null &&
+          profile.vahRowIndex !== null &&
+          row.rowIndex >= profile.valRowIndex &&
+          row.rowIndex <= profile.vahRowIndex
+        ) {
+          ctx.fillStyle = 'rgba(255, 212, 0, 0.035)';
+          ctx.fillRect(bodyX, top, info.bodyWidth, pxPerRow);
+        }
+
         const letters = row.letters;
-        const drawLetters = settings.display !== 'blocks' && rowHeight >= 8;
+        const drawLetters = settings.display !== 'blocks' && pxPerRow >= 11;
         if (drawLetters) {
-          ctx.font = `${clamp(rowHeight * 0.85, 8, 12)}px ui-monospace, Consolas, monospace`;
+          const fontSize = clamp(pxPerRow * 0.8, 10, 14);
+          ctx.font = `600 ${fontSize}px ui-monospace, Consolas, monospace`;
           ctx.textBaseline = 'middle';
           ctx.textAlign = 'center';
           for (let i = 0; i < letters.length; i += 1) {
@@ -294,32 +438,23 @@ export class TpoChart {
             ctx.fillStyle = rowColor(bracketIdx);
             ctx.fillText(bracketLetter(bracketIdx), cx, y + 0.5);
           }
-        } else if (rowHeight >= 3) {
-          const height = Math.max(1.5, rowHeight - 1.5);
+        } else {
+          // Blocks fallback when explicitly chosen or zoomed below letter size.
+          const height = Math.max(1.5, pxPerRow - 1.6);
           for (let i = 0; i < letters.length; i += 1) {
             const bracketIdx = letters[i];
             const column = settings.splitColumns ? bracketIdx : i;
             const cx = bodyX + column * cellWidth;
             if (cx + cellWidth < plotLeft || cx > plotRight) continue;
             ctx.fillStyle = rowColor(bracketIdx);
-            ctx.fillRect(cx + 0.75, top + 0.75, cellWidth - 1.5, height);
+            ctx.fillRect(cx + 0.8, top + 0.8, cellWidth - 1.6, height);
           }
-        } else {
-          const scale = maxTpo > 0 ? row.tpoCount / maxTpo : 0;
-          const width = Math.max(1, scale * info.bodyWidth);
-          ctx.fillStyle = 'rgba(201, 160, 255, 0.55)';
-          ctx.fillRect(bodyX, top, width, Math.max(1, rowHeight - 0.4));
         }
 
-        // Singles marker.
-        if (settings.showSingles && profile.singlesRowIndices?.has(row.rowIndex)) {
-          ctx.strokeStyle = COLORS.amber;
-          ctx.lineWidth = 1;
-          ctx.strokeRect(bodyX + 0.5, top + 0.75, info.bodyWidth - 1, Math.max(1, rowHeight - 1.5));
-        }
-
-        // POC row marker.
+        // POC row highlight.
         if (settings.showPOC && profile.pocRowIndex === row.rowIndex) {
+          ctx.fillStyle = 'rgba(255, 212, 0, 0.10)';
+          ctx.fillRect(bodyX, top, info.bodyWidth, pxPerRow);
           ctx.strokeStyle = COLORS.amber;
           ctx.lineWidth = 1.5;
           ctx.beginPath();
@@ -328,12 +463,31 @@ export class TpoChart {
           ctx.stroke();
         }
 
-        // Volume bars.
+        // Singles marker: left amber tick plus subtle tint.
+        if (settings.showSingles && profile.singlesRowIndices?.has(row.rowIndex)) {
+          ctx.fillStyle = 'rgba(245, 166, 35, 0.10)';
+          ctx.fillRect(bodyX, top, info.bodyWidth, pxPerRow);
+          ctx.fillStyle = COLORS.or;
+          ctx.fillRect(bodyX - 4.5, top + 1, 3, Math.max(1, pxPerRow - 2));
+        }
+
+        // Volume bars beside the TPO profile.
         if (settings.showVolumeBars && row.volume > 0) {
           const width = (row.volume / maxVolume) * volumeBarsWidth;
           const isVolumePoc = profile.volumePocRowIndex === row.rowIndex;
-          ctx.fillStyle = isVolumePoc ? 'rgba(255, 212, 0, 0.7)' : COLORS.volume;
-          ctx.fillRect(volumeX, top + rowHeight * 0.15, Math.max(0.5, width), Math.max(1, rowHeight * 0.7));
+          ctx.fillStyle = isVolumePoc ? 'rgba(255, 212, 0, 0.72)' : COLORS.volume;
+          const barHeight = Math.max(1, pxPerRow * 0.7);
+          ctx.fillRect(volumeX, y - barHeight / 2, Math.max(0.5, width), barHeight);
+        }
+
+        // Divider line between letters/blocks and volume bars.
+        if (settings.showVolumeBars && row.rowIndex === topRow) {
+          ctx.strokeStyle = 'rgba(74, 35, 82, 0.6)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(Math.round(volumeX - volumeGap / 2) + 0.5, plotTop);
+          ctx.lineTo(Math.round(volumeX - volumeGap / 2) + 0.5, plotBottom);
+          ctx.stroke();
         }
       }
 
@@ -341,16 +495,14 @@ export class TpoChart {
       if (settings.showVA && profile.valRowIndex !== null && profile.vahRowIndex !== null) {
         ctx.strokeStyle = COLORS.vaLine;
         ctx.lineWidth = 1;
-        ctx.setLineDash([4, 3]);
         for (const idx of [profile.vahRowIndex, profile.valRowIndex]) {
-          if (idx < minRow || idx > maxRow) continue;
           const y = rowY(idx);
+          if (y < plotTop - pxPerRow || y > plotBottom + pxPerRow) continue;
           ctx.beginPath();
           ctx.moveTo(bodyX - 2, y);
           ctx.lineTo(bodyX + info.bodyWidth + 2, y);
           ctx.stroke();
         }
-        ctx.setLineDash([]);
       }
 
       // Initial balance and opening range lines.
@@ -376,7 +528,7 @@ export class TpoChart {
           if (y < plotTop || y > plotBottom) continue;
           ctx.beginPath();
           ctx.moveTo(bodyX - 4, y);
-          ctx.lineTo(bodyX + info.bodyWidth, y);
+          ctx.lineTo(bodyX + info.bodyWidth + volumeGap + volumeBarsWidth, y);
           ctx.stroke();
         }
       }
@@ -388,6 +540,7 @@ export class TpoChart {
         for (const idx of [profile.volumeValRowIndex, profile.volumeVahRowIndex]) {
           if (idx === null || idx === undefined) continue;
           const y = rowY(idx);
+          if (y < plotTop || y > plotBottom) continue;
           ctx.beginPath();
           ctx.moveTo(volumeX, y);
           ctx.lineTo(volumeX + volumeBarsWidth, y);
@@ -398,37 +551,92 @@ export class TpoChart {
       // Hover highlight row across the profile.
       if (this.hover && this.pointerInside && this.hover.profileIndex === pIndex && this.hover.rowIndex !== null) {
         const y = rowY(this.hover.rowIndex);
-        ctx.strokeStyle = 'rgba(255, 212, 0, 0.45)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([3, 3]);
-        ctx.strokeRect(bodyX - 2.5, y - rowHeight / 2 + 0.5, info.bodyWidth + 4, Math.max(1, rowHeight - 1));
-        ctx.setLineDash([]);
+        if (y >= plotTop - pxPerRow && y <= plotBottom + pxPerRow) {
+          ctx.strokeStyle = 'rgba(255, 212, 0, 0.45)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.strokeRect(bodyX - 2.5, y - pxPerRow / 2 + 0.5, info.width + 5, Math.max(1, pxPerRow - 1));
+          ctx.setLineDash([]);
+        }
       }
 
-      profileByX.push({ profile, info, bodyX, volumeX, rowMap });
+      profileByX.push({ profile, info, bodyX, volumeX });
     }
     ctx.restore();
 
-    // Header labels per profile.
+    // Live last-price marker (dotted line across the plot + axis pill).
+    let liveY = null;
+    if (Number.isFinite(this.lastPrice) && this.lastPrice > 0) {
+      const y = yForTick(priceToTicks(this.lastPrice, tickSize));
+      if (y >= plotTop && y <= plotBottom) {
+        liveY = y;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(plotLeft, plotTop, plotWidth, plotHeight);
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(255, 212, 0, 0.85)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(plotLeft, Math.round(y) + 0.5);
+        ctx.lineTo(plotRight, Math.round(y) + 0.5);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = COLORS.amber;
+        ctx.beginPath();
+        ctx.moveTo(plotRight - 8, y - 4);
+        ctx.lineTo(plotRight, y);
+        ctx.lineTo(plotRight - 8, y + 4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Vertical scrollbar hint when the price range is scrollable.
+    if (overflow) {
+      const rowCount = maxRow - minRow + 1;
+      const visibleRows = Math.max(1, plotHeight / pxPerRow);
+      const thumbHeight = clamp((plotHeight * visibleRows) / rowCount, 26, plotHeight);
+      const scrollRange = Math.max(1, rowCount - visibleRows);
+      const progress = clamp((maxRow - topRow - this.scrollPx / pxPerRow) / scrollRange, 0, 1);
+      const trackX = plotRight - 6;
+      ctx.fillStyle = 'rgba(201, 160, 255, 0.14)';
+      ctx.fillRect(trackX, plotTop, 4, plotHeight);
+      ctx.fillStyle = 'rgba(201, 160, 255, 0.58)';
+      ctx.fillRect(trackX, plotTop + progress * (plotHeight - thumbHeight), 4, thumbHeight);
+    }
+
+    // Header labels per profile (clipped to each profile's own column).
     for (const entry of profileByX) {
       if (!entry) continue;
       const { profile, info, bodyX } = entry;
+      const clipStart = Math.max(plotLeft, bodyX);
+      const clipEnd = Math.min(plotRight, bodyX + info.width + profileGap - 10);
+      if (clipEnd <= clipStart) continue;
       ctx.save();
       ctx.beginPath();
-      ctx.rect(Math.max(plotLeft, bodyX), 4, Math.min(info.width + profileGap - 2, plotRight - bodyX), headerHeight - 4);
+      ctx.rect(clipStart, 4, clipEnd - clipStart, headerHeight - 6);
       ctx.clip();
-      ctx.font = '10px ui-monospace, Consolas, monospace';
+      const labelX = Math.max(clipStart + 2, bodyX);
       ctx.textBaseline = 'alphabetic';
       ctx.textAlign = 'left';
-      ctx.fillStyle = COLORS.text;
+      ctx.font = '600 11px ui-monospace, Consolas, monospace';
+      ctx.fillStyle = COLORS.bright;
       const kind = profile.sessionKind === 'rth' ? 'RTH' : 'ON';
-      ctx.fillText(`${kind} ${profile.sessionDate}`, bodyX, 14);
+      ctx.fillText(`${kind} ${profile.sessionDate}`, labelX, 18);
+      ctx.font = '10px ui-monospace, Consolas, monospace';
       ctx.fillStyle = COLORS.dim;
-      const vaText =
-        profile.pocPrice !== null && profile.pocPrice !== undefined
-          ? `POC ${formatPriceValue(profile.pocPrice, this.precision())} · TPO ${profile.tpoCount} · V ${formatVolume(profile.volume)}`
-          : `TPO ${profile.tpoCount} · V ${formatVolume(profile.volume)}`;
-      ctx.fillText(vaText, bodyX, 27);
+      const pocText = profile.pocPrice !== null && profile.pocPrice !== undefined
+        ? `POC ${formatPriceValue(profile.pocPrice, precision)}`
+        : 'POC —';
+      const vaText = profile.vah !== null && profile.val !== null
+        ? `VA ${formatPriceValue(profile.val, precision)}–${formatPriceValue(profile.vah, precision)}`
+        : '';
+      const line2 = `${pocText}${vaText ? ` · ${vaText}` : ''}`;
+      ctx.fillText(line2, labelX, 31);
+      ctx.fillStyle = COLORS.dim;
+      ctx.fillText(`TPO ${profile.tpoCount} · V ${formatVolume(profile.volume)}`, labelX, 42);
       ctx.restore();
     }
 
@@ -443,13 +651,24 @@ export class TpoChart {
     ctx.font = '10px ui-monospace, Consolas, monospace';
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    for (let rowIndex = maxRow; rowIndex >= minRow; rowIndex -= 1) {
-      if ((maxRow - rowIndex) % labelEvery !== 0 && rowIndex !== minRow) continue;
+    const labelEvery = Math.max(1, Math.ceil(10 / Math.max(1, pxPerRow)));
+    for (let rowIndex = topRow; rowIndex >= lowestVisible; rowIndex -= 1) {
+      if ((topRow - rowIndex) % labelEvery !== 0 && rowIndex !== minRow) continue;
       const y = rowY(rowIndex);
-      if (y < plotTop || y > plotBottom) continue;
       const price = rowIndex * letterTicks * tickSize;
       ctx.fillStyle = COLORS.dim;
-      ctx.fillText(formatPriceValue(price, this.precision()), plotRight + 7, y);
+      ctx.fillText(formatPriceValue(price, precision), plotRight + 7, y);
+    }
+    if (liveY !== null) {
+      const pillHeight = 16;
+      ctx.fillStyle = COLORS.amber;
+      ctx.fillRect(plotRight + 2, liveY - pillHeight / 2, cssWidth - plotRight - 5, pillHeight);
+      ctx.fillStyle = '#150a24';
+      ctx.font = '600 10px ui-monospace, Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(formatPriceValue(this.lastPrice, precision), plotRight + (cssWidth - plotRight) / 2, liveY + 0.5);
+      ctx.textAlign = 'left';
     }
 
     // Bottom footer.
@@ -464,11 +683,21 @@ export class TpoChart {
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
     ctx.fillStyle = COLORS.dim;
-    ctx.fillText(
-      `TPO · ${settings.bracketMinutes}m brackets · ${letterTicks} tick${letterTicks === 1 ? '' : 's'}/row · ${settings.valueAreaMethod === 'B' ? 'VA-B' : 'VA-A'} ${settings.valueAreaPercent}% · IB ${settings.ibMinutes}m · OR ${settings.orMinutes}m`,
-      plotLeft,
-      plotBottom + 7,
-    );
+    const latestProfile = this.profiles[this.profiles.length - 1];
+    const latestBrackets = latestProfile?.brackets ?? [];
+    const latestBracket = latestBrackets[latestBrackets.length - 1] ?? null;
+    const liveBracketText = latestBracket
+      ? ` · ${latestProfile.sessionKind === 'rth' ? 'RTH' : 'ON'} ${latestBracket.letter} ${formatCT(latestBracket.startMs / 1000, false)}–${formatCT(latestBracket.endMs / 1000, false)}`
+      : '';
+    const footerInfo = `TPO · ${settings.bracketMinutes}m · ${letterTicks} tick${letterTicks === 1 ? '' : 's'}/row · ${settings.valueAreaMethod === 'B' ? 'VA-B' : 'VA-A'} ${settings.valueAreaPercent}% · IB ${settings.ibMinutes}m · OR ${settings.orMinutes}m${liveBracketText}`;
+    ctx.fillText(footerInfo, plotLeft, plotBottom + 8);
+    const infoWidth = ctx.measureText(footerInfo).width;
+    const hintText = 'Wheel scroll · Ctrl+wheel zoom · Shift+wheel pan · drag · dbl-click reset';
+    const hintWidth = ctx.measureText(hintText).width;
+    if (plotLeft + infoWidth + 20 + hintWidth <= plotRight) {
+      ctx.textAlign = 'right';
+      ctx.fillText(hintText, plotRight - 6, plotBottom + 8);
+    }
   }
 
   locateEvent(event) {
@@ -478,7 +707,8 @@ export class TpoChart {
     const x = event.clientX - rect.left;
     const y = event.clientY - rect.top;
     if (x < layout.plotLeft || x > layout.plotRight || y < layout.plotTop || y > layout.plotBottom) return null;
-    const rowIndex = Math.round(layout.maxRow - (y - layout.plotTop) / layout.rowHeight - 0.5);
+    const rowFloat = layout.topRow + 0.5 - (y - layout.gridTop) / layout.pxPerRow;
+    const rowIndex = Math.round(rowFloat);
     if (rowIndex < layout.minRow || rowIndex > layout.maxRow) return null;
     let profileIndex = -1;
     let column = null;
@@ -524,14 +754,11 @@ export class TpoChart {
           ? `${formatPriceValue(row.priceLow, precision)}–${formatPriceValue(row.priceHigh, precision)}`
           : formatPriceValue(row.priceLow, precision);
       let letterText = '';
-      if (settingsHas(this.settings, 'splitColumns')) {
-        // column -> bracket index
-        if (info.column !== null && info.column >= 0) {
-          const bracketIdx = this.settings?.tpo?.splitColumns ? info.column : row.letters[info.column];
-          if (bracketIdx !== undefined && row.letters.includes(bracketIdx)) {
-            const bracket = profile.brackets.find((b) => b.index === bracketIdx);
-            letterText = ` · ${bracketLetter(bracketIdx)} ${bracket ? `${formatCT(bracket.startMs / 1000, false)}–${formatCT(bracket.endMs / 1000, false)} V ${formatVolume(bracket.volume)}` : ''}`;
-          }
+      if (info.column !== null && info.column >= 0) {
+        const bracketIdx = this.settings?.tpo?.splitColumns ? info.column : row.letters[info.column];
+        if (bracketIdx !== undefined && row.letters.includes(bracketIdx)) {
+          const bracket = profile.brackets.find((b) => b.index === bracketIdx);
+          letterText = ` · ${bracketLetter(bracketIdx)} ${bracket ? `${formatCT(bracket.startMs / 1000, false)}–${formatCT(bracket.endMs / 1000, false)} V ${formatVolume(bracket.volume)}` : ''}`;
         }
       }
       rowLine =
@@ -545,19 +772,82 @@ export class TpoChart {
     });
   }
 
+  scrollVerticallyByPixels(deltaPx) {
+    const layout = this.layout;
+    if (!layout || !layout.overflow) {
+      this.scrollPx = 0;
+      return;
+    }
+    const px = layout.pxPerRow;
+    const rowCount = layout.maxRow - layout.minRow + 1;
+    const visibleRows = Math.max(1, Math.floor(layout.plotHeight / px));
+    const minTop = layout.minRow + Math.min(visibleRows - 1, rowCount - 1);
+    let top = layout.topRow;
+    let offset = this.scrollPx + deltaPx;
+    while (offset >= px) {
+      if (top <= minTop) {
+        offset = 0;
+        break;
+      }
+      top -= 1;
+      offset -= px;
+    }
+    while (offset < 0) {
+      if (top >= layout.maxRow) {
+        offset = 0;
+        break;
+      }
+      top += 1;
+      offset += px;
+    }
+    if (top < minTop) {
+      top = minTop;
+      offset = 0;
+    }
+    if (top > layout.maxRow) {
+      top = layout.maxRow;
+      offset = 0;
+    }
+    this.topRow = top;
+    this.scrollPx = clamp(offset, 0, Math.max(0, px - 0.01));
+    this.zoomPx = this.zoomPx ?? layout.pxPerRow;
+    this.hover = null;
+    this.emitHover(null);
+    this.render();
+  }
+
   handlePointerDown(event) {
     if (event.button !== 0) return;
     const layout = this.layout;
-    if (!layout || layout.maxScroll <= 0) return;
-    this.dragging = { startX: event.clientX, scrollX: this.scrollX };
+    if (!layout || (layout.maxScroll <= 0 && !layout.overflow)) return;
+    this.dragging = {
+      startX: event.clientX,
+      startY: event.clientY,
+      lastY: event.clientY,
+      scrollX: this.scrollX,
+      pxPerRow: layout.pxPerRow,
+      overflow: layout.overflow,
+    };
     this.canvas.setPointerCapture?.(event.pointerId);
   }
 
   handlePointerMove(event) {
     if (this.dragging) {
       const dx = event.clientX - this.dragging.startX;
-      this.scrollX = clamp(this.dragging.scrollX - dx, 0, this.layout?.maxScroll ?? 0);
-      this.render();
+      const dyStep = event.clientY - this.dragging.lastY;
+      this.dragging.lastY = event.clientY;
+      const layout = this.layout;
+      if (layout) {
+        if (layout.maxScroll > 0 && Math.abs(dx) > 2) {
+          this.scrollX = clamp(this.dragging.scrollX - dx, 0, layout.maxScroll);
+        }
+        if (this.dragging.overflow && Math.abs(event.clientY - this.dragging.startY) > 2) {
+          this.zoomPx = this.zoomPx ?? this.dragging.pxPerRow;
+          this.scrollVerticallyByPixels(-dyStep);
+          return;
+        }
+        this.render();
+      }
       return;
     }
     this.pointerInside = true;
@@ -594,14 +884,50 @@ export class TpoChart {
 
   handleWheel(event) {
     const layout = this.layout;
-    if (!layout || layout.maxScroll <= 0) return;
+    if (!layout) return;
     event.preventDefault();
-    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-    this.scrollX = clamp(this.scrollX + delta, 0, layout.maxScroll);
-    this.render();
-  }
-}
+    const rect = this.canvas.getBoundingClientRect();
+    const pointerY = event.clientY - rect.top;
+    const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
 
-function settingsHas(settings, key) {
-  return Boolean(settings && settings.tpo && key in settings.tpo);
+    if (event.ctrlKey || event.altKey) {
+      const current = layout.pxPerRow;
+      const next = clamp(current * factor, TPO_MIN_ROW_HEIGHT, 90);
+      if (Math.abs(next - current) < 0.001) return;
+      const rowFloat = clamp(
+        layout.topRow + 0.5 - (pointerY - layout.gridTop) / layout.pxPerRow,
+        layout.minRow,
+        layout.maxRow,
+      );
+      this.zoomPx = next;
+      this.scrollPx = 0;
+      const rowCount = layout.maxRow - layout.minRow + 1;
+      if (rowCount * next > layout.plotHeight + 0.5) {
+        const desiredTop = rowFloat + (pointerY - layout.plotTop) / next - 0.5;
+        this.topRow = Math.round(desiredTop);
+      } else {
+        this.topRow = null;
+      }
+      this.hover = null;
+      this.emitHover(null);
+      this.render();
+      return;
+    }
+
+    if (event.shiftKey) {
+      if (layout.maxScroll <= 0) return;
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      this.scrollX = clamp(this.scrollX + delta * 0.5, 0, layout.maxScroll);
+      this.hover = null;
+      this.emitHover(null);
+      this.render();
+      return;
+    }
+
+    if (!layout.overflow) return;
+    const rawDelta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+    const pixelDelta = event.deltaMode === 1 ? rawDelta * 30 : rawDelta;
+    // A little damping makes mouse-wheel scrolling smooth rather than jumpy.
+    this.scrollVerticallyByPixels(pixelDelta * 0.5);
+  }
 }
