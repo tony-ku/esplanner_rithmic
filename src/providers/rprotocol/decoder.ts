@@ -2,7 +2,14 @@ import { decimalsForTickSize } from '../../domain/price.js';
 import { BOOK_PRESENCE, type BookInputLevel, type BookMessage } from '../../domain/bookEngine.js';
 import { QUOTE_PRESENCE, type QuoteDelta } from '../../domain/quoteState.js';
 import { TRADE_PRESENCE, type TradeDelta } from '../../domain/tradeState.js';
-import type { Aggressor, Bar, Instrument, QuoteSide, ValueAreaLevel } from '../../domain/types.js';
+import type {
+  Aggressor,
+  Bar,
+  FootprintPriceCell,
+  Instrument,
+  QuoteSide,
+  ValueAreaLevel,
+} from '../../domain/types.js';
 import type { ProviderKind } from '../../domain/types.js';
 import { optionalFiniteNumber, optionalSafeInt, type ProtoObject } from './proto.js';
 
@@ -356,8 +363,14 @@ export function instrumentFromReference(
 export interface DecodedVolumeProfileMinuteBar {
   time: number;
   levels: ValueAreaLevel[];
+  cells: FootprintPriceCell[];
   profileVolume: number;
   reportedVolume: number;
+  open?: number;
+  high?: number;
+  low?: number;
+  close?: number;
+  trades: number;
 }
 
 function zipProfileVolumes(
@@ -404,9 +417,28 @@ export function decodeVolumeProfileMinuteBar(
     raw.profile_ask_volume_64,
     raw.profile_ask_volume,
   );
+  const noAggressorTrades = zipProfileVolumes(
+    'profile_no_aggressor_trades_64',
+    prices,
+    raw.profile_no_aggressor_trades_64,
+    raw.profile_no_aggressor_trades,
+  );
+  const bidTrades = zipProfileVolumes(
+    'profile_bid_aggressor_trades_64',
+    prices,
+    raw.profile_bid_aggressor_trades_64,
+    raw.profile_bid_aggressor_trades,
+  );
+  const askTrades = zipProfileVolumes(
+    'profile_ask_aggressor_trades_64',
+    prices,
+    raw.profile_ask_aggressor_trades_64,
+    raw.profile_ask_aggressor_trades,
+  );
   const reportedVolume = optionalSafeInt(raw.volume, 'volume') ?? 0;
 
   const levels: ValueAreaLevel[] = [];
+  const cells: FootprintPriceCell[] = [];
   let profileVolume = 0;
   for (let index = 0; index < prices.length; index += 1) {
     const price = optionalFiniteNumber(prices[index], `profile_price[${index}]`);
@@ -414,9 +446,35 @@ export function decodeVolumeProfileMinuteBar(
     const volume = noAggressor[index] + bid[index] + ask[index];
     if (volume <= 0) continue;
     levels.push({ price, volume });
+    cells.push({
+      price,
+      bidVolume: bid[index],
+      askVolume: ask[index],
+      neutralVolume: noAggressor[index],
+      bidTrades: bidTrades[index],
+      askTrades: askTrades[index],
+      neutralTrades: noAggressorTrades[index],
+      trades: bidTrades[index] + askTrades[index] + noAggressorTrades[index],
+    });
     profileVolume += volume;
   }
-  return { time, levels, profileVolume, reportedVolume };
+  const open = optionalFiniteNumber(raw.open_price, 'open_price');
+  const high = optionalFiniteNumber(raw.high_price, 'high_price');
+  const low = optionalFiniteNumber(raw.low_price, 'low_price');
+  const close = optionalFiniteNumber(raw.close_price, 'close_price');
+  const trades = optionalSafeInt(raw.num_trades, 'num_trades') ?? 0;
+  return {
+    time,
+    levels,
+    cells,
+    profileVolume,
+    reportedVolume,
+    ...(open !== undefined && open > 0 ? { open } : {}),
+    ...(high !== undefined && high > 0 ? { high } : {}),
+    ...(low !== undefined && low > 0 ? { low } : {}),
+    ...(close !== undefined && close > 0 ? { close } : {}),
+    trades,
+  };
 }
 
 export interface DecodedTickPrint {
@@ -424,6 +482,8 @@ export interface DecodedTickPrint {
   size: number;
   timeMs: number;
   seq?: string;
+  bidVolume: number;
+  askVolume: number;
 }
 
 /**
@@ -450,7 +510,9 @@ export function decodeTickBarReplay(raw: ProtoObject): DecodedTickPrint | null {
 
   const seqArray = repeatedArray(raw.data_bar_seq_num);
   const seq = seqArray.length > 0 ? String(seqArray[seqArray.length - 1]) : undefined;
-  return { price, size, timeMs, seq };
+  const bidVolume = optionalSafeInt(raw.bid_volume, 'bid_volume') ?? 0;
+  const askVolume = optionalSafeInt(raw.ask_volume, 'ask_volume') ?? 0;
+  return { price, size, timeMs, seq, bidVolume, askVolume };
 }
 
 export function decodeVolumeAtPrice(raw: ProtoObject): {

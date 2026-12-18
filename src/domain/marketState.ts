@@ -3,6 +3,7 @@ import { VolumeProfileEngine, type SessionWindow } from './valueArea.js';
 import type {
   Bar,
   BookSnapshot,
+  FootprintMinute,
   Instrument,
   MarketSnapshot,
   PreviousValueAreaSnapshot,
@@ -113,9 +114,20 @@ export class MarketState {
     return this.profileEngine?.getSessionProfiles() ?? [];
   }
 
-  addProfileTrade(trade: Trade): void {
-    if (!this.profileEngine || trade.isSnapshot) return;
-    this.profileEngine.addTrade(trade.price, trade.size, trade.eventTimeMs, this.now());
+  addProfileTrade(trade: Trade): FootprintMinute | undefined {
+    if (!this.profileEngine || trade.isSnapshot) return undefined;
+    const result = this.profileEngine.addTrade(
+      trade.price,
+      trade.size,
+      trade.eventTimeMs,
+      this.now(),
+      trade.aggressor,
+    );
+    return result.minute;
+  }
+
+  getFootprintMinutes(fromSec = 0, toSec = Number.POSITIVE_INFINITY): FootprintMinute[] {
+    return this.profileEngine?.getFootprintMinutes(fromSec, toSec) ?? [];
   }
 
   seedValueArea(input: {

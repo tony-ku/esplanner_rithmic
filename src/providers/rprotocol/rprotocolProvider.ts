@@ -1,12 +1,15 @@
-import fs from 'node:fs';
+﻿import fs from 'node:fs';
 import type { Logger } from '../../logging.js';
 import { BookEngine } from '../../domain/bookEngine.js';
 import { decimalsForTickSize, priceToTicks, ticksToPrice } from '../../domain/price.js';
+import { normalizeRithmicSplit } from '../../domain/footprint.js';
 import { QuoteState } from '../../domain/quoteState.js';
 import { TRADE_PRESENCE, TradeState, chooseEventTimeMs, type TradeStateApplyResult } from '../../domain/tradeState.js';
 import type {
   Bar,
   BookSnapshot,
+  FootprintPriceCell,
+  FootprintTick,
   Instrument,
   PlantState,
   ProviderError,
@@ -20,6 +23,8 @@ import type {
 import {
   ProviderEventBus,
   ProviderException,
+  type FootprintTicksRequest,
+  type FootprintTicksResult,
   type HistoryRequest,
   type HistoryResult,
   type MarketDataProvider,
@@ -94,6 +99,19 @@ interface ReplayCollector {
   resolve: (frames: ProtoObject[]) => void;
   reject: (error: ProviderException) => void;
   timer: NodeJS.Timeout;
+}
+
+interface ProfileMinuteAccumulator {
+  timeSec: number;
+  open?: number;
+  high?: number;
+  low?: number;
+  close?: number;
+  firstFrameTime?: number;
+  lastFrameTime?: number;
+  volume: number;
+  trades: number;
+  cells: Map<number, FootprintPriceCell>;
 }
 
 interface StreamCollector {
@@ -522,6 +540,44 @@ export class RProtocolProvider implements MarketDataProvider {
       };
     }
   }
+  /** Streaming 1-trade tick replay used for price-rotation footprint bars. */
+  async loadFootprintTicks(request: FootprintTicksRequest): Promise<FootprintTicksResult> {
+    const symbol = request.symbol.toUpperCase();
+    const exchange = request.exchange.toUpperCase();
+    const fromSec = Math.floor(request.fromSec);
+    const toSec = Math.floor(request.toSec);
+    if (!Number.isFinite(fromSec) || !Number.isFinite(toSec) || toSec < fromSec || fromSec <= 0) {
+      return { ticks: [], complete: true, pages: 0 };
+    }
+    if (!this.history.isReady()) {
+      const ready = await this.waitForHistoryReady(Math.min(this.opts.historyWaitMs ?? 8000, 3000));
+      if (!ready) {
+        throw new ProviderException('HISTORY_NOT_READY', 'History Plant is not ready for footprint ticks', true);
+      }
+    }
+    const ticks: FootprintTick[] = [];
+    const minMs = fromSec * 1000;
+    const maxMs = (toSec + 1) * 1000 - 1;
+    await this.requestStreamReplay(
+      'tick',
+      'RequestTickBarReplay',
+      buildTickBarReplayPayload({ symbol, exchange, fromSec, toSec, resumeBars: true }),
+      (message) => {
+        const print = decodeTickBarReplay(message);
+        if (!print) return;
+        if (print.timeMs < minMs || print.timeMs > maxMs) return;
+        ticks.push({
+          timeMs: print.timeMs,
+          price: print.price,
+          size: print.size,
+          bidVolume: print.bidVolume,
+          askVolume: print.askVolume,
+        });
+      },
+      30000,
+    );
+    return { ticks, complete: true, pages: 1 };
+  }
 
   private profileTickSize(): number {
     const tickSize = this.instrumentValue?.tickSize;
@@ -547,33 +603,157 @@ export class RProtocolProvider implements MarketDataProvider {
       .map((tick) => ({ price: ticksToPrice(tick, tickSize, precision), volume: map.get(tick) as number }));
   }
 
-  private bucketMapsToBuckets(
-    bucketMaps: Map<number, Map<number, number>>,
+  private makeMinuteAccumulator(timeSec: number): ProfileMinuteAccumulator {
+    return {
+      timeSec,
+      volume: 0,
+      trades: 0,
+      cells: new Map(),
+    };
+  }
+
+  private mergeCellPart(
+    target: Map<number, FootprintPriceCell>,
     tickSize: number,
-  ): ValueAreaBucket[] {
-    return [...bucketMaps.entries()]
-      .filter(([timeSec, map]) => Number.isFinite(timeSec) && map.size > 0)
-      .sort((a, b) => a[0] - b[0])
-      .map(([timeSec, map]) => ({
-        timeSec,
-        levels: this.profileMapToLevels(map, tickSize),
+    tick: number,
+    part: {
+      bidVolume: number;
+      askVolume: number;
+      neutralVolume: number;
+      bidTrades?: number;
+      askTrades?: number;
+      neutralTrades?: number;
+      trades?: number;
+    },
+  ): void {
+    const precision = decimalsForTickSize(tickSize);
+    const existing = target.get(tick);
+    if (!existing) {
+      target.set(tick, {
+        price: ticksToPrice(tick, tickSize, precision),
+        bidVolume: part.bidVolume,
+        askVolume: part.askVolume,
+        neutralVolume: part.neutralVolume,
+        bidTrades: part.bidTrades ?? 0,
+        askTrades: part.askTrades ?? 0,
+        neutralTrades: part.neutralTrades ?? 0,
+        trades: part.trades ?? 0,
+      });
+      return;
+    }
+    existing.bidVolume += part.bidVolume;
+    existing.askVolume += part.askVolume;
+    existing.neutralVolume += part.neutralVolume;
+    existing.bidTrades = (existing.bidTrades ?? 0) + (part.bidTrades ?? 0);
+    existing.askTrades = (existing.askTrades ?? 0) + (part.askTrades ?? 0);
+    existing.neutralTrades = (existing.neutralTrades ?? 0) + (part.neutralTrades ?? 0);
+    existing.trades = (existing.trades ?? 0) + (part.trades ?? 0);
+  }
+
+  private mergeOhlc(
+    acc: ProfileMinuteAccumulator,
+    timeSec: number,
+    open: number | undefined,
+    high: number | undefined,
+    low: number | undefined,
+    close: number | undefined,
+  ): void {
+    if (open !== undefined && open > 0) {
+      if (acc.firstFrameTime === undefined || timeSec < acc.firstFrameTime) {
+        acc.open = open;
+        acc.firstFrameTime = timeSec;
+      }
+    }
+    if (close !== undefined && close > 0) {
+      if (acc.lastFrameTime === undefined || timeSec >= acc.lastFrameTime) {
+        acc.close = close;
+        acc.lastFrameTime = timeSec;
+      }
+    }
+    if (high !== undefined && high > 0) acc.high = acc.high === undefined ? high : Math.max(acc.high, high);
+    if (low !== undefined && low > 0) acc.low = acc.low === undefined ? low : Math.min(acc.low, low);
+  }
+
+  private accumulatorsToBuckets(
+    accumulators: Map<number, ProfileMinuteAccumulator>,
+    tickSize: number,
+  ): { levels: ValueAreaLevel[]; buckets: ValueAreaBucket[]; totals: Map<number, number> } {
+    const precision = decimalsForTickSize(tickSize);
+    const totals = new Map<number, number>();
+    const buckets: ValueAreaBucket[] = [];
+    for (const acc of [...accumulators.values()].sort((a, b) => a.timeSec - b.timeSec)) {
+      if (acc.cells.size === 0) continue;
+      const ticks = [...acc.cells.keys()].sort((a, b) => a - b);
+      const cells = ticks.map((tick) => ({ ...(acc.cells.get(tick) as FootprintPriceCell) }));
+      const levels: ValueAreaLevel[] = cells.map((cell) => ({
+        price: cell.price,
+        volume: cell.bidVolume + cell.askVolume + cell.neutralVolume,
       }));
+      for (let i = 0; i < ticks.length; i += 1) {
+        const tick = ticks[i];
+        const level = levels[i];
+        totals.set(tick, (totals.get(tick) ?? 0) + level.volume);
+      }
+      const minPrice = ticksToPrice(ticks[0], tickSize, precision);
+      const maxPrice = ticksToPrice(ticks[ticks.length - 1], tickSize, precision);
+      const open = acc.open ?? minPrice;
+      const close = acc.close ?? maxPrice;
+      const high = Math.max(acc.high ?? maxPrice, maxPrice);
+      const low = Math.min(acc.low ?? minPrice, minPrice);
+      const totalVolume = levels.reduce((sum, level) => sum + level.volume, 0);
+      buckets.push({
+        timeSec: acc.timeSec,
+        levels,
+        cells,
+        open,
+        high,
+        low,
+        close,
+        volume: acc.volume > 0 ? acc.volume : totalVolume,
+        trades: acc.trades,
+      });
+    }
+    return { levels: this.profileMapToLevels(totals, tickSize), buckets, totals };
   }
 
   private combineBuckets(tickSize: number, ...lists: ValueAreaBucket[][]): ValueAreaBucket[] {
-    const byTime = new Map<number, Map<number, number>>();
+    const accumulators = new Map<number, ProfileMinuteAccumulator>();
     for (const list of lists) {
       for (const bucket of list) {
-        if (!Number.isFinite(bucket.timeSec) || !Array.isArray(bucket.levels)) continue;
-        let target = byTime.get(bucket.timeSec);
-        if (!target) {
-          target = new Map<number, number>();
-          byTime.set(bucket.timeSec, target);
+        if (!bucket || !Number.isFinite(bucket.timeSec) || !Array.isArray(bucket.levels)) continue;
+        const timeSec = Math.floor(bucket.timeSec);
+        let acc = accumulators.get(timeSec);
+        if (!acc) {
+          acc = this.makeMinuteAccumulator(timeSec);
+          accumulators.set(timeSec, acc);
         }
-        this.mergeProfileLevels(target, bucket.levels, tickSize);
+        const cells: FootprintPriceCell[] =
+          bucket.cells ??
+          bucket.levels.map((level) => ({
+            price: level.price,
+            bidVolume: 0,
+            askVolume: 0,
+            neutralVolume: level.volume,
+          }));
+        for (const cell of cells) {
+          if (!Number.isFinite(cell.price) || cell.price <= 0) continue;
+          const tick = priceToTicks(cell.price, tickSize);
+          this.mergeCellPart(acc.cells, tickSize, tick, {
+            bidVolume: cell.bidVolume,
+            askVolume: cell.askVolume,
+            neutralVolume: cell.neutralVolume,
+            bidTrades: cell.bidTrades,
+            askTrades: cell.askTrades,
+            neutralTrades: cell.neutralTrades,
+            trades: cell.trades,
+          });
+        }
+        this.mergeOhlc(acc, timeSec, bucket.open, bucket.high, bucket.low, bucket.close);
+        if (Number.isFinite(bucket.volume) && (bucket.volume as number) > 0) acc.volume += bucket.volume as number;
+        if (Number.isFinite(bucket.trades) && (bucket.trades as number) > 0) acc.trades += bucket.trades as number;
       }
     }
-    return this.bucketMapsToBuckets(byTime, tickSize);
+    return this.accumulatorsToBuckets(accumulators, tickSize).buckets;
   }
 
   private async loadNativeProfile(
@@ -583,8 +763,7 @@ export class RProtocolProvider implements MarketDataProvider {
     nativeEndSecExclusive: number,
   ): Promise<{ levels: ValueAreaLevel[]; buckets: ValueAreaBucket[] }> {
     const tickSize = this.profileTickSize();
-    const map = new Map<number, number>();
-    const bucketMaps = new Map<number, Map<number, number>>();
+    const accumulators = new Map<number, ProfileMinuteAccumulator>();
     let framesInWindow = 0;
     let invalidFrames = 0;
 
@@ -614,13 +793,27 @@ export class RProtocolProvider implements MarketDataProvider {
           invalidFrames += 1;
           return;
         }
-        this.mergeProfileLevels(map, bar.levels, tickSize);
-        let bucket = bucketMaps.get(bar.time);
-        if (!bucket) {
-          bucket = new Map<number, number>();
-          bucketMaps.set(bar.time, bucket);
+        let acc = accumulators.get(bar.time);
+        if (!acc) {
+          acc = this.makeMinuteAccumulator(bar.time);
+          accumulators.set(bar.time, acc);
         }
-        this.mergeProfileLevels(bucket, bar.levels, tickSize);
+        for (const cell of bar.cells) {
+          if (!Number.isFinite(cell.price) || cell.price <= 0) continue;
+          const tick = priceToTicks(cell.price, tickSize);
+          this.mergeCellPart(acc.cells, tickSize, tick, {
+            bidVolume: cell.bidVolume,
+            askVolume: cell.askVolume,
+            neutralVolume: cell.neutralVolume,
+            bidTrades: cell.bidTrades,
+            askTrades: cell.askTrades,
+            neutralTrades: cell.neutralTrades,
+            trades: cell.trades,
+          });
+        }
+        this.mergeOhlc(acc, bar.time, bar.open, bar.high, bar.low, bar.close);
+        acc.volume += bar.profileVolume;
+        acc.trades += bar.trades;
       },
       30000,
     );
@@ -631,10 +824,8 @@ export class RProtocolProvider implements MarketDataProvider {
     if (framesInWindow === 0) {
       throw new ProviderException('PROFILE_NO_DATA', 'No native volume-profile minutes returned', true);
     }
-    return {
-      levels: this.profileMapToLevels(map, tickSize),
-      buckets: this.bucketMapsToBuckets(bucketMaps, tickSize),
-    };
+    const built = this.accumulatorsToBuckets(accumulators, tickSize);
+    return { levels: built.levels, buckets: built.buckets };
   }
 
   private async loadTickProfile(
@@ -644,8 +835,7 @@ export class RProtocolProvider implements MarketDataProvider {
     toSec: number,
   ): Promise<{ levels: ValueAreaLevel[]; prints: number; buckets: ValueAreaBucket[] }> {
     const tickSize = this.profileTickSize();
-    const map = new Map<number, number>();
-    const bucketMaps = new Map<number, Map<number, number>>();
+    const accumulators = new Map<number, ProfileMinuteAccumulator>();
     let prints = 0;
     const minTimeMs = fromSec * 1000;
     const maxTimeMs = (toSec + 1) * 1000 - 1;
@@ -665,26 +855,33 @@ export class RProtocolProvider implements MarketDataProvider {
         if (!print) return;
         if (print.timeMs < minTimeMs || print.timeMs > maxTimeMs) return;
         prints += 1;
-        const tick = priceToTicks(print.price, tickSize);
-        map.set(tick, (map.get(tick) ?? 0) + print.size);
-        const bucketSec = Math.floor(print.timeMs / 60_000) * 60;
-        let bucket = bucketMaps.get(bucketSec);
-        if (!bucket) {
-          bucket = new Map<number, number>();
-          bucketMaps.set(bucketSec, bucket);
+        const timeSec = Math.floor(print.timeMs / 60_000) * 60;
+        let acc = accumulators.get(timeSec);
+        if (!acc) {
+          acc = this.makeMinuteAccumulator(timeSec);
+          accumulators.set(timeSec, acc);
         }
-        bucket.set(tick, (bucket.get(tick) ?? 0) + print.size);
+        const tick = priceToTicks(print.price, tickSize);
+        const split = normalizeRithmicSplit(print.size, print.bidVolume, print.askVolume);
+        this.mergeCellPart(acc.cells, tickSize, tick, {
+          bidVolume: split.bidVolume,
+          askVolume: split.askVolume,
+          neutralVolume: split.neutralVolume,
+          bidTrades: split.bidVolume > 0 ? 1 : 0,
+          askTrades: split.askVolume > 0 ? 1 : 0,
+          neutralTrades: split.neutralVolume > 0 ? 1 : 0,
+          trades: 1,
+        });
+        this.mergeOhlc(acc, timeSec, print.price, print.price, print.price, print.price);
+        acc.volume += print.size;
+        acc.trades += 1;
       },
       20000,
     );
 
-    return {
-      levels: this.profileMapToLevels(map, tickSize),
-      prints,
-      buckets: this.bucketMapsToBuckets(bucketMaps, tickSize),
-    };
+    const built = this.accumulatorsToBuckets(accumulators, tickSize);
+    return { levels: built.levels, prints, buckets: built.buckets };
   }
-
   private requestStreamReplay(
     kind: 'tick' | 'profile',
     typeName: string,
@@ -1437,7 +1634,7 @@ export class RProtocolProvider implements MarketDataProvider {
     if (overall === 'connecting' || overall === 'authenticating' || overall === 'backfilling') {
       detailParts.push('Connecting and loading market data');
     }
-    if (historyState === 'reconnecting') detailParts.push('History Plant reconnecting — live ticks continue');
+    if (historyState === 'reconnecting') detailParts.push('History Plant reconnecting â€” live ticks continue');
     if (historyState === 'auth_failed' || historyState === 'displaced' || historyState === 'stopped') {
       if (!this.stopping && this.historyPlantError) detailParts.push(`History Plant: ${this.historyPlantError.message}`);
     }
@@ -1446,9 +1643,9 @@ export class RProtocolProvider implements MarketDataProvider {
     if (tickerState === 'ready') {
       const bookState = this.bookEngine?.getState();
       if (bookState === 'unavailable') detailParts.push('Order book unavailable');
-      else if (bookState === 'stale') detailParts.push('Order book stale — resyncing');
+      else if (bookState === 'stale') detailParts.push('Order book stale â€” resyncing');
       if (this.historyAvailable === false && !this.historyReplayError && historyState !== 'reconnecting') {
-        detailParts.push('History unavailable — showing live ticks only');
+        detailParts.push('History unavailable â€” showing live ticks only');
       }
     }
     if (overall === 'degraded' && this.tickerError) detailParts.push(this.tickerError.message);

@@ -7,14 +7,18 @@ import {
 } from '../domain/valueArea.js';
 import type {
   Bar,
+  FootprintClassificationSource,
+  FootprintMinute,
   Instrument,
   ProviderStatus,
+  RotationFootprintBar,
   Trade,
   ValueAreaBucket,
   ValueAreaLevel,
   ValueAreaSource,
 } from '../domain/types.js';
 import { MarketState } from '../domain/marketState.js';
+import { RotationFootprintService, type FootprintBarsResult, type FootprintStatus } from './rotationFootprint.js';
 import {
   ProviderException,
   type MarketDataProvider,
@@ -29,7 +33,16 @@ export type ServiceEvent =
   | { type: 'instrument'; instrument: Instrument }
   | { type: 'status'; status: ProviderStatus }
   | { type: 'ready' }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  | { type: 'minute'; minute: FootprintMinute }
+  | { type: 'minutesReset' }
+  | {
+      type: 'footprintBars';
+      rotationTicks: number;
+      source: FootprintClassificationSource;
+      bars: RotationFootprintBar[];
+    }
+  | { type: 'footprintReset' };
 
 export type ServiceListener = (event: ServiceEvent) => void;
 
@@ -89,6 +102,7 @@ export class MarketService {
   private profileRefreshToken = 0;
   private profileBoundaryTimer?: NodeJS.Timeout;
   private readonly unsubscribeProvider: () => void;
+  readonly rotationFootprint: RotationFootprintService;
 
   constructor(
     private readonly provider: MarketDataProvider,
@@ -98,7 +112,40 @@ export class MarketService {
     this.logger = options.logger.child('market');
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? sleepDefault;
+    this.rotationFootprint = new RotationFootprintService(provider, {
+      historyHours: options.historyHours,
+      logger: this.logger,
+      getInstrument: () => this.state.instrument,
+      now: this.now,
+      sleep: this.sleep,
+      onEvent: (event) => {
+        if (event.type === 'bars') {
+          this.emit({
+            type: 'footprintBars',
+            rotationTicks: event.rotationTicks,
+            source: event.source,
+            bars: event.bars,
+          });
+        } else if (event.type === 'reset') {
+          this.emit({ type: 'footprintReset' });
+        }
+      },
+    });
     this.unsubscribeProvider = provider.on((event) => this.handleProviderEvent(event));
+  }
+
+  async getFootprintBars(
+    rotationTicks: number,
+    source: FootprintClassificationSource,
+  ): Promise<FootprintBarsResult> {
+    return this.rotationFootprint.getBars(rotationTicks, source);
+  }
+
+  getFootprintStatus(
+    rotationTicks: number,
+    source: FootprintClassificationSource,
+  ): FootprintStatus {
+    return this.rotationFootprint.getStatus(rotationTicks, source);
   }
 
   on(listener: ServiceListener): () => void {
@@ -218,7 +265,10 @@ export class MarketService {
       return;
     }
     if (event.type === 'streamReady') {
-      if (!this.initializing && !this.stopping) this.startProfileRefresh(event.atMs);
+      if (!this.initializing && !this.stopping) {
+        this.rotationFootprint.handleStreamReady();
+        this.startProfileRefresh(event.atMs);
+      }
       return;
     }
     if (this.initializing && this.buffer) {
@@ -236,7 +286,8 @@ export class MarketService {
     const trade = event.trade;
     const bar = this.state.applyTrade(trade);
     if (!trade.isSnapshot && this.shouldApplyBufferedProfileTrade(trade, seed)) {
-      this.state.addProfileTrade(trade);
+      const minute = this.state.addProfileTrade(trade);
+      if (minute) this.emit({ type: 'minute', minute });
     }
     this.emit({ type: 'state' });
     if (bar) this.emit({ type: 'bar', bar });
@@ -259,8 +310,13 @@ export class MarketService {
       const trade = event.trade;
       const bar = this.state.applyTrade(trade);
       if (!trade.isSnapshot) {
-        if (this.profileBuffer) this.profileBuffer.push(trade);
-        else this.state.addProfileTrade(trade);
+        if (this.profileBuffer) {
+          this.profileBuffer.push(trade);
+        } else {
+          const minute = this.state.addProfileTrade(trade);
+          if (minute) this.emit({ type: 'minute', minute });
+        }
+        this.rotationFootprint.applyTrade(trade);
       }
       this.emit({ type: 'state' });
       if (bar) this.emit({ type: 'bar', bar });
@@ -505,6 +561,7 @@ export class MarketService {
         nowMs,
       });
     }
+    this.emit({ type: 'minutesReset' });
   }
 
   private startProfileRefresh(_atMs: number): void {
@@ -574,6 +631,7 @@ export class MarketService {
         }
         this.scheduleProfileBoundary();
         this.emit({ type: 'state' });
+        this.emit({ type: 'minutesReset' });
       } catch (error) {
         if (token !== this.profileRefreshToken || this.stopping) return;
         this.logger.warn('Value area profile rebuild failed', {
@@ -602,7 +660,10 @@ export class MarketService {
       this.profileBoundaryTimer = undefined;
       if (this.stopping) return;
       const changed = this.state.advanceProfileClock(this.now());
-      if (changed) this.emit({ type: 'state' });
+      if (changed) {
+        this.emit({ type: 'state' });
+        this.emit({ type: 'minutesReset' });
+      }
       this.scheduleProfileBoundary();
     }, Math.max(10, Math.min(delay, 2_147_000_000)));
     timer.unref?.();

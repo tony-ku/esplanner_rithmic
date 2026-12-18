@@ -132,6 +132,34 @@ export function createApp(options: CreateAppOptions): AppInstance {
     });
   });
 
+  app.get('/api/footprint-minutes', (req, res) => {
+    const fromSecRaw = typeof req.query.fromSec === 'string' ? Number(req.query.fromSec) : 0;
+    const toSecRaw = typeof req.query.toSec === 'string' ? Number(req.query.toSec) : Number.POSITIVE_INFINITY;
+    const fromSec = Number.isFinite(fromSecRaw) && fromSecRaw > 0 ? Math.floor(fromSecRaw) : 0;
+    const toSec = Number.isFinite(toSecRaw) && toSecRaw > 0 ? Math.floor(toSecRaw) : Number.POSITIVE_INFINITY;
+    res.json({ minutes: state.getFootprintMinutes(fromSec, toSec), serverTime: Date.now() });
+  });
+
+  app.get('/api/footprint-bars', async (req, res) => {
+    const rotationTicksRaw = typeof req.query.rotationTicks === 'string' ? Number(req.query.rotationTicks) : 4;
+    const rotationTicks = Number.isFinite(rotationTicksRaw) ? Math.floor(rotationTicksRaw) : 4;
+    const sourceRaw = typeof req.query.source === 'string' ? req.query.source.toLowerCase() : 'rotation';
+    const source = sourceRaw === 'rithmic' ? 'rithmic' : 'rotation';
+    try {
+      const result = await service.getFootprintBars(rotationTicks, source);
+      res.json({ ...result, serverTime: Date.now() });
+    } catch (error) {
+      if (error instanceof Error && /rotationTicks/.test(error.message)) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      logger.warn('Footprint bars request failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({ error: error instanceof Error ? error.message : 'footprint bars unavailable' });
+    }
+  });
+
   app.get('/api/config', (_req, res) => {
     res.json({
       provider: provider.kind,

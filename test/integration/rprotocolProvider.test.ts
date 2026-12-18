@@ -622,22 +622,33 @@ test('loadVolumeProfile native-first combines completed minute profiles with tic
     { price: 7000.25, volume: 7 },
     { price: 7000.5, volume: 3 },
   ]);
-  assert.deepEqual(slice.buckets, [
-    {
-      timeSec: base,
-      levels: [
-        { price: 7000, volume: 10 },
-        { price: 7000.25, volume: 5 },
-      ],
-    },
-    {
-      timeSec: base + 60,
-      levels: [
-        { price: 7000.25, volume: 2 },
-        { price: 7000.5, volume: 3 },
-      ],
-    },
-  ]);
+  assert.deepEqual(
+    slice.buckets?.map((bucket) => ({ timeSec: bucket.timeSec, levels: bucket.levels })),
+    [
+      {
+        timeSec: base,
+        levels: [
+          { price: 7000, volume: 10 },
+          { price: 7000.25, volume: 5 },
+        ],
+      },
+      {
+        timeSec: base + 60,
+        levels: [
+          { price: 7000.25, volume: 2 },
+          { price: 7000.5, volume: 3 },
+        ],
+      },
+    ],
+  );
+  const firstBucketCells = slice.buckets?.[0]?.cells;
+  assert.deepEqual(
+    firstBucketCells?.map((cell) => [cell.price, cell.bidVolume, cell.askVolume]),
+    [
+      [7000, 6, 4],
+      [7000.25, 3, 2],
+    ],
+  );
   assert.ok(server.received.some((m) => m.templateId === 208 && m.info.infraType === 3));
   assert.ok(server.received.some((m) => m.templateId === 206 && m.info.infraType === 3));
 });
@@ -682,10 +693,13 @@ test('loadVolumeProfile falls back to full 1-tick replay when native profile is 
     { price: 7001, volume: 4 },
     { price: 7001.25, volume: 2 },
   ]);
-  assert.deepEqual(slice.buckets, [
-    { timeSec: base, levels: [{ price: 7001, volume: 4 }] },
-    { timeSec: base + 60, levels: [{ price: 7001.25, volume: 2 }] },
-  ]);
+  assert.deepEqual(
+    slice.buckets?.map((bucket) => ({ timeSec: bucket.timeSec, levels: bucket.levels })),
+    [
+      { timeSec: base, levels: [{ price: 7001, volume: 4 }] },
+      { timeSec: base + 60, levels: [{ price: 7001.25, volume: 2 }] },
+    ],
+  );
   assert.ok(server.received.some((m) => m.templateId === 206 && m.message?.start_index === fromSec));
 });
 
@@ -734,15 +748,18 @@ test('truncated tick replay sends RequestResumeBars with request_key and continu
     { price: 7002, volume: 3 },
     { price: 7002.25, volume: 5 },
   ]);
-  assert.deepEqual(slice.buckets, [
-    {
-      timeSec: base,
-      levels: [
-        { price: 7002, volume: 3 },
-        { price: 7002.25, volume: 5 },
-      ],
-    },
-  ]);
+  assert.deepEqual(
+    slice.buckets?.map((bucket) => ({ timeSec: bucket.timeSec, levels: bucket.levels })),
+    [
+      {
+        timeSec: base,
+        levels: [
+          { price: 7002, volume: 3 },
+          { price: 7002.25, volume: 5 },
+        ],
+      },
+    ],
+  );
   const resumeMsg = server.received.find((m) => m.templateId === 210);
   assert.equal(resumeMsg?.message?.request_key, 'rk-77');
 });

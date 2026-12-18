@@ -1,9 +1,19 @@
 import type WebSocket from 'ws';
 import type { WebSocketServer } from 'ws';
 import type { Logger } from '../logging.js';
-import type { Bar } from '../domain/types.js';
+import type {
+  Bar,
+  FootprintClassificationSource,
+  FootprintMinute,
+  RotationFootprintBar,
+} from '../domain/types.js';
 import { MarketState } from '../domain/marketState.js';
 import { MarketService, type ServiceEvent } from './marketService.js';
+
+interface FootprintSubscription {
+  rotationTicks: number;
+  source: FootprintClassificationSource;
+}
 
 export interface UiHubOptions {
   pushHz?: number;
@@ -17,11 +27,20 @@ export interface UiHubOptions {
 interface ClientState {
   ws: WebSocket;
   needsSnapshot: boolean;
+  footprint?: FootprintSubscription;
+  tpo?: boolean;
 }
 
 export class UiHub {
   private readonly clients = new Map<WebSocket, ClientState>();
   private readonly pendingBars = new Map<number, Bar>();
+  private readonly pendingMinutes = new Map<number, FootprintMinute>();
+  private readonly pendingFootprintBars = new Map<
+    string,
+    { rotationTicks: number; source: FootprintClassificationSource; bars: Map<number, RotationFootprintBar> }
+  >();
+  private minutesResetPending = false;
+  private footprintResetPending = false;
   private dirtyState = true;
   private seq = 0;
   private readonly flushTimer: NodeJS.Timeout;
@@ -87,9 +106,26 @@ export class UiHub {
 
     if (text.length > 2048) return;
     try {
-      const message = JSON.parse(text) as { type?: string };
+      const message = JSON.parse(text) as {
+        type?: string;
+        rotationTicks?: number;
+        source?: string;
+      };
       if (message.type === 'ping') {
         this.sendJson(ws, { type: 'pong', serverTime: Date.now() });
+        return;
+      }
+      const client = this.clients.get(ws);
+      if (!client) return;
+      if (message.type === 'footprint-subscribe') {
+        const n = Math.floor(Number(message.rotationTicks ?? 4));
+        const rotationTicks = Number.isFinite(n) && n >= 1 && n <= 200 ? n : 4;
+        const source: FootprintClassificationSource = message.source === 'rithmic' ? 'rithmic' : 'rotation';
+        client.footprint = { rotationTicks, source };
+        return;
+      }
+      if (message.type === 'tpo-subscribe') {
+        client.tpo = true;
       }
     } catch {
       // Ignore malformed client messages.
@@ -102,6 +138,28 @@ export class UiHub {
       this.dirtyState = true;
       return;
     }
+    if (event.type === 'minute') {
+      this.pendingMinutes.set(event.minute.time, event.minute);
+      return;
+    }
+    if (event.type === 'minutesReset') {
+      this.minutesResetPending = true;
+      return;
+    }
+    if (event.type === 'footprintBars') {
+      const key = `${event.source}:${event.rotationTicks}`;
+      let entry = this.pendingFootprintBars.get(key);
+      if (!entry) {
+        entry = { rotationTicks: event.rotationTicks, source: event.source, bars: new Map() };
+        this.pendingFootprintBars.set(key, entry);
+      }
+      for (const bar of event.bars) entry.bars.set(bar.seq, bar);
+      return;
+    }
+    if (event.type === 'footprintReset') {
+      this.footprintResetPending = true;
+      return;
+    }
     if (event.type === 'state' || event.type === 'status' || event.type === 'instrument' || event.type === 'ready') {
       this.dirtyState = true;
     }
@@ -110,11 +168,28 @@ export class UiHub {
   private flush(): void {
     if (this.clients.size === 0) {
       this.pendingBars.clear();
+      this.pendingMinutes.clear();
+      this.pendingFootprintBars.clear();
+      this.minutesResetPending = false;
+      this.footprintResetPending = false;
+      this.dirtyState = false;
       return;
     }
 
     const bars = [...this.pendingBars.values()].sort((a, b) => a.time - b.time);
     this.pendingBars.clear();
+    const minutes = [...this.pendingMinutes.values()].sort((a, b) => a.time - b.time);
+    this.pendingMinutes.clear();
+    const footprintBars = [...this.pendingFootprintBars.values()].map((entry) => ({
+      rotationTicks: entry.rotationTicks,
+      source: entry.source,
+      bars: [...entry.bars.values()].sort((a, b) => a.seq - b.seq),
+    }));
+    this.pendingFootprintBars.clear();
+    const minutesReset = this.minutesResetPending;
+    this.minutesResetPending = false;
+    const footprintReset = this.footprintResetPending;
+    this.footprintResetPending = false;
     const stateDirty = this.dirtyState;
     this.dirtyState = false;
 
@@ -145,6 +220,32 @@ export class UiHub {
 
       if (stateDirty) {
         this.sendJson(ws, { type: 'state', state: this.state.getPublicState(++this.seq, this.topBookLevels) });
+      }
+
+      if (client.tpo) {
+        if (minutesReset) this.sendJson(ws, { type: 'minutes-reset' });
+        if (minutes.length > 0) {
+          this.sendJson(ws, { type: 'minutes', minutes, seq: ++this.seq });
+        }
+      }
+
+      if (client.footprint) {
+        if (footprintReset) this.sendJson(ws, { type: 'footprint-reset' });
+        for (const entry of footprintBars) {
+          if (
+            entry.rotationTicks !== client.footprint.rotationTicks ||
+            entry.source !== client.footprint.source
+          ) {
+            continue;
+          }
+          this.sendJson(ws, {
+            type: 'footprint-bars',
+            rotationTicks: entry.rotationTicks,
+            source: entry.source,
+            bars: entry.bars,
+            seq: ++this.seq,
+          });
+        }
       }
     }
   }

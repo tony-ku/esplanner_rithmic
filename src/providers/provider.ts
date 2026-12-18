@@ -1,6 +1,7 @@
 import type {
   Bar,
   BookSnapshot,
+  FootprintTick,
   Instrument,
   ProviderError,
   ProviderKind,
@@ -71,6 +72,21 @@ export interface VolumeProfileSlice {
   coverageStartMs?: number;
 }
 
+export interface FootprintTicksRequest {
+  symbol: string;
+  exchange: string;
+  /** Inclusive first second of the tape range (including lookback warm-up if requested). */
+  fromSec: number;
+  /** Inclusive last second of the tape range. */
+  toSec: number;
+}
+
+export interface FootprintTicksResult {
+  ticks: FootprintTick[];
+  complete: boolean;
+  pages: number;
+}
+
 export interface ProviderSnapshot {
   instrument?: Instrument;
   lastTrade?: Trade;
@@ -96,6 +112,7 @@ export interface MarketDataProvider {
   stop(): Promise<void>;
   loadHistory(request: HistoryRequest): Promise<HistoryResult>;
   loadVolumeProfile?(request: VolumeProfileRequest): Promise<VolumeProfileSlice>;
+  loadFootprintTicks?(request: FootprintTicksRequest): Promise<FootprintTicksResult>;
   on(listener: ProviderListener): () => void;
   getStatus(): ProviderStatus;
   getSnapshot(): ProviderSnapshot;
