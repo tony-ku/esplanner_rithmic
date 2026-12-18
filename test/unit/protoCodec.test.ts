@@ -490,7 +490,14 @@ test('volume profile / tick replay / resume request builders and decoders', () =
   );
   assert.equal(tickFrame.typeName, 'ResponseTickBarReplay');
   const print = decodeTickBarReplay(tickFrame.message as Record<string, any>);
-  assert.deepEqual(print, { price: 7112.5, size: 4, timeMs: 1_790_000_001_411, seq: 'seq-1' });
+  assert.deepEqual(print, {
+    price: 7112.5,
+    size: 4,
+    timeMs: 1_790_000_001_411,
+    seq: 'seq-1',
+    bidVolume: 0,
+    askVolume: 4,
+  });
   assert.equal(decodeTickBarReplay({ template_id: 207, rq_handler_rp_code: ['0'], rp_code: [] }), null);
   assert.equal(isReplayTruncationNotice(tickFrame.message as Record<string, any>), false);
 
@@ -528,6 +535,24 @@ test('volume profile / tick replay / resume request builders and decoders', () =
     { price: 7000.25, volume: 60 },
     { price: 7001, volume: 25 },
   ]);
+  assert.deepEqual(
+    minute?.cells.map((cell) => ({
+      price: cell.price,
+      bidVolume: cell.bidVolume,
+      askVolume: cell.askVolume,
+      neutralVolume: cell.neutralVolume,
+    })),
+    [
+      { price: 7000, bidVolume: 10, askVolume: 5, neutralVolume: 0 },
+      { price: 7000.25, bidVolume: 20, askVolume: 40, neutralVolume: 0 },
+      { price: 7001, bidVolume: 5, askVolume: 20, neutralVolume: 0 },
+    ],
+  );
+  assert.equal(minute?.open, 7000);
+  assert.equal(minute?.high, 7001);
+  assert.equal(minute?.low, 7000);
+  assert.equal(minute?.close, 7000.5);
+  assert.equal(minute?.trades, 5);
   assert.equal(decodeVolumeProfileMinuteBar({ template_id: 209, rq_handler_rp_code: [], rp_code: ['0'] }), null);
   assert.throws(
     () =>

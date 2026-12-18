@@ -146,11 +146,92 @@ export interface ValueAreaLevel {
   volume: number;
 }
 
+/** Per-price split volume cell used by footprint charts and TPO profiles. */
+export interface FootprintPriceCell {
+  price: number;
+  /** Aggressive sell volume (traded at the bid). */
+  bidVolume: number;
+  /** Aggressive buy volume (traded at the ask). */
+  askVolume: number;
+  /** Volume with no aggressor/rotation classification. */
+  neutralVolume: number;
+  bidTrades?: number;
+  askTrades?: number;
+  neutralTrades?: number;
+  trades?: number;
+}
+
 /** Chronological volume-at-price bucket used to reconstruct the developing VPOC. */
 export interface ValueAreaBucket {
   /** Bucket open time, UTC epoch seconds. */
   timeSec: number;
   levels: ValueAreaLevel[];
+  /** Optional split footprint cells for the minute. */
+  cells?: FootprintPriceCell[];
+  open?: number;
+  high?: number;
+  low?: number;
+  close?: number;
+  volume?: number;
+  trades?: number;
+}
+
+/** Canonical one-minute footprint data retained for TPO charts and native split profiles. */
+export interface FootprintMinute {
+  /** Minute open time, UTC epoch seconds. */
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  trades: number;
+  levels: FootprintPriceCell[];
+  complete: boolean;
+  source: ValueAreaSource;
+  sessionKey?: string;
+  sessionKind?: ProfileSessionKind;
+  sessionDate?: string;
+  sessionStartMs?: number;
+  sessionEndMs?: number;
+}
+
+export type FootprintClassificationSource = 'rotation' | 'rithmic';
+
+/** Chronological print from tick replay or live trades. */
+export interface FootprintTick {
+  timeMs: number;
+  price: number;
+  size: number;
+  bidVolume: number;
+  askVolume: number;
+  aggressor?: Aggressor;
+}
+
+/** Price-rotation footprint bar (new bar only after an N-tick reversal from the bar extreme). */
+export interface RotationFootprintBar {
+  seq: number;
+  sessionKey: string;
+  sessionKind: ProfileSessionKind;
+  sessionDate: string;
+  sessionStartMs: number;
+  sessionEndMs: number;
+  direction: 'up' | 'down' | 'undecided';
+  startTimeMs: number;
+  endTimeMs: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  trades: number;
+  bidVolume: number;
+  askVolume: number;
+  neutralVolume: number;
+  cells: FootprintPriceCell[];
+  rotationTicks: number;
+  source: FootprintClassificationSource;
+  inProgress: boolean;
 }
 
 export interface Bar {

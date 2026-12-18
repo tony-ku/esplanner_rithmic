@@ -11,9 +11,25 @@ import {
   planVpocExtension,
   sessionForEpoch,
 } from './chart-core.js';
+import { loadSettings, normalizeSettings, saveSettings, DEFAULT_SETTINGS } from './settings-core.js';
+import { FootprintChart } from './footprint-chart.js';
+import { TpoChart } from './tpo-chart.js';
+import { buildTpoProfiles } from './tpo-core.js';
+
+const MODE_STORAGE_KEY = 'rithmic-chart-mode-v1';
 
 const els = {
   chart: document.getElementById('chart'),
+  lwChart: document.getElementById('lw-chart'),
+  footprintCanvas: document.getElementById('footprint-canvas'),
+  tpoCanvas: document.getElementById('tpo-canvas'),
+  modeSelect: document.getElementById('chart-mode-select'),
+  modeStatus: document.getElementById('mode-status'),
+  settingsToggle: document.getElementById('settings-toggle'),
+  settingsPanel: document.getElementById('settings-panel'),
+  settingsBody: document.getElementById('settings-body'),
+  settingsClose: document.getElementById('settings-close'),
+  settingsReset: document.getElementById('settings-reset'),
   chartPane: document.getElementById('chart-pane'),
   symbol: document.getElementById('symbol'),
   exchange: document.getElementById('exchange'),
@@ -33,6 +49,7 @@ const els = {
   sessionBadge: document.getElementById('session-badge'),
   chartNote: document.getElementById('chart-note'),
   chartEmpty: document.getElementById('chart-empty'),
+  chartEmptyTitle: document.querySelector('#chart-empty .chart-empty-title'),
   chartEmptySub: document.getElementById('chart-empty-sub'),
   tooltip: document.getElementById('ohlc-tooltip'),
   staleBanner: document.getElementById('stale-banner'),
@@ -72,9 +89,32 @@ const state = {
   valueAreaLevels: [],
   previousValueArea: null,
   sessionProfiles: [],
+  mode: 'candle',
+  settings: normalizeSettings(null),
+  activeSessionKey: null,
+  instrumentKey: null,
+  footprint: {
+    bars: [],
+    status: null,
+    loading: false,
+    error: null,
+    requestId: 0,
+    configKey: null,
+  },
+  tpo: {
+    minutesByTime: new Map(),
+    profiles: [],
+    loading: false,
+    error: null,
+    requestId: 0,
+    renderTimer: 0,
+  },
 };
 
 let chart;
+let footprintRenderer;
+let tpoRenderer;
+let modeRenderRaf = 0;
 let candleSeries;
 let volumeSeries;
 let lastVpocStepData = [];
@@ -87,7 +127,7 @@ let valueAreaLabelRaf = 0;
 const VPOC_COLOR = '#ffd400';
 
 function initChart() {
-  chart = LightweightCharts.createChart(els.chart, {
+  chart = LightweightCharts.createChart(els.lwChart, {
     autoSize: true,
     layout: {
       background: { color: COLORS.chartBg },
@@ -132,9 +172,12 @@ function initChart() {
   });
   chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
 
-  chart.timeScale().subscribeVisibleLogicalRangeChange(() => scheduleValueAreaLabels());
+  chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+    if (state.mode === 'candle') scheduleValueAreaLabels();
+  });
 
   chart.subscribeCrosshairMove((param) => {
+    if (state.mode !== 'candle') return;
     if (!param || !param.time || !param.point || param.point.x < 0 || param.point.y < 0) {
       els.tooltip.hidden = true;
       return;
@@ -165,6 +208,11 @@ function precisionFor() {
   return Number.isInteger(precision) ? precision : 2;
 }
 
+function instrumentKeyFor(instrument) {
+  if (!instrument) return '';
+  return `${instrument.symbol || ''}|${instrument.exchange || ''}|${instrument.displaySymbol || ''}|${instrument.tickSize ?? ''}|${instrument.pricePrecision ?? ''}`;
+}
+
 function applyInstrument() {
   const instrument = state.instrument;
   if (!instrument) return;
@@ -176,14 +224,32 @@ function applyInstrument() {
     : 0.01;
   const priceFormat = { type: 'price', precision, minMove: tickSize };
   candleSeries.applyOptions({ priceFormat });
-  applyValueArea();
+  if (state.mode === 'candle') applyValueArea();
+  if (state.mode === 'footprint' && footprintRenderer) {
+    footprintRenderer.setData({
+      bars: state.footprint.bars,
+      instrument: state.instrument,
+      settings: state.settings,
+      status: state.footprint.status,
+      preserveView: true,
+    });
+  }
+  if (state.mode === 'tpo') scheduleTpoRecompute();
 }
 
 function applyBarPeriodNote() {
   const period = state.barPeriod;
   if (!Number.isFinite(period) || period <= 0) return;
   const label = period % 60 === 0 ? `${period / 60}m` : `${period}s`;
-  els.chartNote.textContent = `${label} · CT`;
+  if (state.mode === 'candle') {
+    els.chartNote.textContent = `${label} · CT`;
+  } else if (state.mode === 'footprint') {
+    const fp = state.settings.footprint;
+    els.chartNote.textContent = `Rotation ${fp.rotationTicks}t · ${fp.source === 'rithmic' ? 'Rithmic bid/ask' : 'Tick rule'}`;
+  } else {
+    const tpo = state.settings.tpo;
+    els.chartNote.textContent = `TPO · ${tpo.bracketMinutes}m · ${tpo.letterTicks}t/row`;
+  }
   chart.applyOptions({
     timeScale: {
       timeVisible: true,
@@ -222,16 +288,22 @@ function resetBars(bars) {
     state.barsByTime.set(bar.time, bar);
   }
   state.sortedTimes = [...state.barsByTime.keys()].sort((a, b) => a - b);
-  const candles = state.sortedTimes.map((time) => barToCandle(state.barsByTime.get(time)));
-  const volumes = state.sortedTimes.map((time) => barToVolume(state.barsByTime.get(time)));
-  candleSeries.setData(candles);
-  volumeSeries.setData(volumes);
-  if (state.sortedTimes.length > 0) chart.timeScale().fitContent();
+  if (state.mode === 'candle') {
+    const candles = state.sortedTimes.map((time) => barToCandle(state.barsByTime.get(time)));
+    const volumes = state.sortedTimes.map((time) => barToVolume(state.barsByTime.get(time)));
+    candleSeries.setData(candles);
+    volumeSeries.setData(volumes);
+    if (state.sortedTimes.length > 0) chart.timeScale().fitContent();
+    updateOverlays();
+    updateSessionBadge();
+    updateLastBar();
+    applyVpocSteps();
+    scheduleValueAreaLabels();
+    return;
+  }
   updateOverlays();
   updateSessionBadge();
   updateLastBar();
-  applyVpocSteps();
-  scheduleValueAreaLabels();
 }
 
 function upsertBars(incoming) {
@@ -250,33 +322,79 @@ function upsertBars(incoming) {
   if (clean.length === 0) return;
   clean.sort((a, b) => a.time - b.time);
 
-  if (needsRebuild) {
-    state.sortedTimes = [...state.barsByTime.keys()].sort((a, b) => a - b);
-    candleSeries.setData(state.sortedTimes.map((time) => barToCandle(state.barsByTime.get(time))));
-    volumeSeries.setData(state.sortedTimes.map((time) => barToVolume(state.barsByTime.get(time))));
-  } else {
-    for (const bar of clean) {
-      if (previousLast === undefined || bar.time >= previousLast) {
-        candleSeries.update(barToCandle(bar));
-        volumeSeries.update(barToVolume(bar));
+  if (state.mode === 'candle') {
+    if (needsRebuild) {
+      state.sortedTimes = [...state.barsByTime.keys()].sort((a, b) => a - b);
+      candleSeries.setData(state.sortedTimes.map((time) => barToCandle(state.barsByTime.get(time))));
+      volumeSeries.setData(state.sortedTimes.map((time) => barToVolume(state.barsByTime.get(time))));
+    } else {
+      for (const bar of clean) {
+        if (previousLast === undefined || bar.time >= previousLast) {
+          candleSeries.update(barToCandle(bar));
+          volumeSeries.update(barToVolume(bar));
+        }
       }
+      state.sortedTimes = [...state.barsByTime.keys()].sort((a, b) => a - b);
     }
-    state.sortedTimes = [...state.barsByTime.keys()].sort((a, b) => a - b);
+    if (wasEmpty && state.sortedTimes.length > 0) chart.timeScale().fitContent();
+    updateOverlays();
+    updateSessionBadge();
+    updateLastBar();
+    updatePriceLine();
+    applyVpocSteps();
+    scheduleValueAreaLabels();
+    return;
   }
-
-  if (wasEmpty && state.sortedTimes.length > 0) chart.timeScale().fitContent();
+  state.sortedTimes = [...state.barsByTime.keys()].sort((a, b) => a - b);
   updateOverlays();
   updateSessionBadge();
   updateLastBar();
-  updatePriceLine();
-  applyVpocSteps();
-  scheduleValueAreaLabels();
 }
 
 function updateOverlays() {
+  if (state.mode === 'footprint') {
+    const loading = state.footprint.loading;
+    const error = state.footprint.error;
+    const hasBars = Array.isArray(state.footprint.bars) && state.footprint.bars.length > 0;
+    const showEmpty = loading || error || !hasBars;
+    els.chartEmpty.hidden = !showEmpty;
+    if (showEmpty) {
+      if (els.chartEmptyTitle) {
+        els.chartEmptyTitle.textContent = loading
+          ? 'Loading rotation footprint…'
+          : error
+            ? 'Footprint unavailable'
+            : 'Waiting for rotation bars…';
+      }
+      const statusDetail = state.footprint.status?.detail;
+      els.chartEmptySub.textContent = error || statusDetail || (loading ? 'Replaying ticks and building price bars' : 'Waiting for trades');
+    }
+    updateModeStatus();
+    return;
+  }
+  if (state.mode === 'tpo') {
+    const loading = state.tpo.loading;
+    const error = state.tpo.error;
+    const hasProfiles = Array.isArray(state.tpo.profiles) && state.tpo.profiles.length > 0;
+    const showEmpty = loading || error || !hasProfiles;
+    els.chartEmpty.hidden = !showEmpty;
+    if (showEmpty) {
+      if (els.chartEmptyTitle) {
+        els.chartEmptyTitle.textContent = loading
+          ? 'Loading TPO profiles…'
+          : error
+            ? 'TPO unavailable'
+            : 'Waiting for TPO data…';
+      }
+      els.chartEmptySub.textContent = error || (loading ? 'Loading canonical minute data' : 'Waiting for minute data');
+    }
+    updateModeStatus();
+    return;
+  }
   const hasBars = state.sortedTimes.length > 0;
   els.chartEmpty.hidden = hasBars;
   if (!hasBars) {
+    if (els.chartEmptyTitle) els.chartEmptyTitle.textContent = 'Waiting for live ticks…';
     if (state.providerStatus && state.providerStatus.state === 'live') {
       els.chartEmptySub.textContent = 'Live feed connected — waiting for trades';
     } else if (state.providerStatus) {
@@ -285,6 +403,41 @@ function updateOverlays() {
       els.chartEmptySub.textContent = 'Connecting to the local feed';
     }
   }
+  updateModeStatus();
+}
+
+function updateModeStatus() {
+  if (!els.modeStatus) return;
+  if (state.mode === 'footprint') {
+    const status = state.footprint.status;
+    if (state.footprint.loading) {
+      els.modeStatus.textContent = 'Loading rotation footprint…';
+    } else if (state.footprint.error) {
+      els.modeStatus.textContent = `Error: ${state.footprint.error}`;
+    } else if (status) {
+      const parts = [];
+      parts.push(status.state === 'live-only' ? 'live only' : status.state === 'partial' ? 'partial history' : status.state === 'error' ? 'replay failed (live only)' : status.state);
+      if (status.coverageFromSec && status.coverageToSec) {
+        parts.push(`coverage ${formatCT(status.coverageFromSec, false)}–${formatCT(status.coverageToSec, false)} CT`);
+      }
+      parts.push(`${status.tickCount} ticks`);
+      els.modeStatus.textContent = parts.join(' · ');
+    } else {
+      els.modeStatus.textContent = '';
+    }
+    return;
+  }
+  if (state.mode === 'tpo') {
+    if (state.tpo.loading) els.modeStatus.textContent = 'Loading TPO minutes…';
+    else if (state.tpo.error) els.modeStatus.textContent = `Error: ${state.tpo.error}`;
+    else if (state.tpo.profiles.length) {
+      els.modeStatus.textContent = `${state.tpo.profiles.length} session${state.tpo.profiles.length === 1 ? '' : 's'} · ${state.settings.tpo.bracketMinutes}m · ${state.settings.tpo.letterTicks} tick${state.settings.tpo.letterTicks === 1 ? '' : 's'}/row`;
+    } else {
+      els.modeStatus.textContent = '';
+    }
+    return;
+  }
+  els.modeStatus.textContent = '';
 }
 
 function updateSessionBadge() {
@@ -374,6 +527,7 @@ function removeVpocLine() {
 }
 
 function applyValueArea() {
+  if (state.mode !== 'candle') return;
   const va = state.valueArea;
   if (!va || va.vpoc === null || va.vpoc === undefined || !Number.isFinite(Number(va.vpoc))) {
     removeVpocLine();
@@ -416,6 +570,7 @@ function activeSessionProfile() {
 }
 
 function applyVpocSteps() {
+  if (state.mode !== 'candle') return;
   const active = activeSessionProfile();
   const va = state.valueArea;
   const source =
@@ -438,15 +593,18 @@ function applyVpocSteps() {
 }
 
 function scheduleValueAreaLabels() {
+  if (state.mode !== 'candle') return;
   if (valueAreaLabelRaf) return;
   valueAreaLabelRaf = window.requestAnimationFrame(() => {
     valueAreaLabelRaf = 0;
+    if (state.mode !== 'candle') return;
     updateValueAreaLabels();
     drawProfileOverlay();
   });
 }
 
 function updateValueAreaLabels() {
+  if (state.mode !== 'candle') return;
   if (!els.vaLabels || !candleSeries) return;
   const va = state.valueArea;
   const previous = state.previousValueArea;
@@ -598,6 +756,7 @@ function drawVpocStepLine(ctx, points, color, lineWidth, plotRight, height) {
 }
 
 function drawProfileOverlay() {
+  if (state.mode !== 'candle') return;
   const canvas = els.profileCanvas;
   if (!canvas || !chart || !candleSeries) return;
   const width = els.chart.clientWidth;
@@ -816,11 +975,230 @@ function updateFeedMeta() {
   els.feedMeta.textContent = age ? `last tick ${age}` : 'last tick —';
 }
 
+function sendWs(payload) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    try {
+      state.ws.send(JSON.stringify(payload));
+    } catch {
+      // Reconnect handler will resubscribe.
+    }
+  }
+}
+
+function showModeTooltip(text) {
+  if (!text) {
+    els.tooltip.hidden = true;
+    els.tooltip.textContent = '';
+    return;
+  }
+  els.tooltip.textContent = text;
+  els.tooltip.hidden = false;
+}
+
+function scheduleModeRender() {
+  if (modeRenderRaf) return;
+  modeRenderRaf = window.requestAnimationFrame(() => {
+    modeRenderRaf = 0;
+    if (state.mode === 'footprint' && footprintRenderer) footprintRenderer.render();
+    else if (state.mode === 'tpo' && tpoRenderer) tpoRenderer.render();
+  });
+}
+
+function activeSessionKeyFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const profiles = Array.isArray(payload.sessionProfiles) ? payload.sessionProfiles : [];
+  const active = profiles.find((profile) => profile && profile.active);
+  if (active?.sessionKey) return active.sessionKey;
+  const va = payload.valueArea;
+  if (va && va.sessionKind && va.sessionDate) return `${va.sessionKind}:${va.sessionDate}`;
+  return null;
+}
+
+function footprintConfigKey() {
+  const fp = state.settings.footprint;
+  return `${fp.source}:${fp.rotationTicks}`;
+}
+
+async function loadFootprintData() {
+  if (!footprintRenderer) return;
+  if (!state.instrument) {
+    state.footprint.loading = true;
+    updateOverlays();
+    return;
+  }
+  const fp = state.settings.footprint;
+  const configKey = footprintConfigKey();
+  const token = ++state.footprint.requestId;
+  state.footprint.loading = true;
+  state.footprint.error = null;
+  if (state.footprint.configKey !== configKey) {
+    state.footprint.bars = [];
+    state.footprint.status = null;
+    state.footprint.configKey = configKey;
+    footprintRenderer.setData({
+      bars: [],
+      instrument: state.instrument,
+      settings: state.settings,
+      status: { state: 'loading' },
+    });
+  }
+  updateOverlays();
+  sendWs({ type: 'footprint-subscribe', rotationTicks: fp.rotationTicks, source: fp.source });
+  try {
+    const url = `/api/footprint-bars?rotationTicks=${encodeURIComponent(fp.rotationTicks)}&source=${encodeURIComponent(fp.source)}`;
+    const response = await fetch(url, { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (token !== state.footprint.requestId) return;
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    state.footprint.loading = false;
+    state.footprint.error = null;
+    state.footprint.status = data.status ?? null;
+    state.footprint.configKey = footprintConfigKey();
+    state.footprint.bars = Array.isArray(data.bars) ? data.bars : [];
+    footprintRenderer.setData({
+      bars: state.footprint.bars,
+      instrument: state.instrument,
+      settings: state.settings,
+      status: state.footprint.status,
+    });
+    updateOverlays();
+    applyBarPeriodNote();
+  } catch (error) {
+    if (token !== state.footprint.requestId) return;
+    state.footprint.loading = false;
+    state.footprint.error = error instanceof Error ? error.message : String(error);
+    state.footprint.bars = [];
+    footprintRenderer.setData({
+      bars: [],
+      instrument: state.instrument,
+      settings: state.settings,
+      status: { state: 'error', detail: state.footprint.error },
+    });
+    updateOverlays();
+  }
+}
+
+async function loadTpoData() {
+  if (!tpoRenderer) return;
+  if (!state.instrument) {
+    state.tpo.loading = true;
+    updateOverlays();
+    return;
+  }
+  const token = ++state.tpo.requestId;
+  state.tpo.loading = true;
+  state.tpo.error = null;
+  updateOverlays();
+  sendWs({ type: 'tpo-subscribe' });
+  try {
+    const response = await fetch('/api/footprint-minutes', { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (token !== state.tpo.requestId) return;
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    const map = new Map();
+    for (const minute of Array.isArray(data.minutes) ? data.minutes : []) {
+      if (minute && Number.isFinite(Number(minute.time))) {
+        map.set(Math.floor(Number(minute.time)), minute);
+      }
+    }
+    state.tpo.minutesByTime = map;
+    state.tpo.loading = false;
+    state.tpo.error = null;
+    recomputeTpoProfiles();
+  } catch (error) {
+    if (token !== state.tpo.requestId) return;
+    state.tpo.loading = false;
+    state.tpo.error = error instanceof Error ? error.message : String(error);
+    state.tpo.profiles = [];
+    tpoRenderer.setData({
+      profiles: [],
+      instrument: state.instrument,
+      settings: state.settings,
+      status: { loading: false, error: state.tpo.error },
+    });
+    updateOverlays();
+  }
+}
+
+function recomputeTpoProfiles() {
+  if (!tpoRenderer) return;
+  const minutes = [...state.tpo.minutesByTime.values()].sort((a, b) => a.time - b.time);
+  const profiles = state.instrument
+    ? buildTpoProfiles(minutes, state.instrument, state.settings.tpo)
+    : [];
+  state.tpo.profiles = profiles;
+  tpoRenderer.setData({
+    profiles,
+    instrument: state.instrument,
+    settings: state.settings,
+    status: { loading: state.tpo.loading, error: state.tpo.error },
+  });
+  updateOverlays();
+  applyBarPeriodNote();
+}
+
+function scheduleTpoRecompute() {
+  if (state.mode !== 'tpo') return;
+  if (state.tpo.renderTimer) return;
+  state.tpo.renderTimer = window.setTimeout(() => {
+    state.tpo.renderTimer = 0;
+    if (state.mode !== 'tpo') return;
+    recomputeTpoProfiles();
+  }, 60);
+}
+
+function restoreCandleChart() {
+  const candles = state.sortedTimes.map((time) => barToCandle(state.barsByTime.get(time)));
+  const volumes = state.sortedTimes.map((time) => barToVolume(state.barsByTime.get(time)));
+  candleSeries.setData(candles);
+  volumeSeries.setData(volumes);
+  if (state.sortedTimes.length > 0) chart.timeScale().fitContent();
+  updatePriceLine();
+  applyValueArea();
+  applyVpocSteps();
+  scheduleValueAreaLabels();
+  updateOverlays();
+}
+
+function setMode(nextMode) {
+  const mode = ['candle', 'footprint', 'tpo'].includes(nextMode) ? nextMode : 'candle';
+  const previous = state.mode;
+  state.mode = mode;
+  try {
+    window.localStorage.setItem(MODE_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage errors
+  }
+  els.chart.classList.remove('chart-mode-candle', 'chart-mode-footprint', 'chart-mode-tpo');
+  els.chart.classList.add(`chart-mode-${mode}`);
+  if (els.modeSelect) els.modeSelect.value = mode;
+  els.tooltip.hidden = true;
+  els.tooltip.textContent = '';
+  applyBarPeriodNote();
+  renderSettingsUI();
+  if (mode === 'candle') {
+    if (previous !== 'candle') restoreCandleChart();
+    else updateOverlays();
+    return;
+  }
+  if (mode === 'footprint') {
+    loadFootprintData();
+    return;
+  }
+  if (mode === 'tpo') {
+    loadTpoData();
+  }
+}
+
 function applyStatePayload(payload) {
   if (!payload || typeof payload !== 'object') return;
   if (payload.instrument) {
-    state.instrument = payload.instrument;
-    applyInstrument();
+    const key = instrumentKeyFor(payload.instrument);
+    if (key !== state.instrumentKey) {
+      state.instrument = payload.instrument;
+      state.instrumentKey = key;
+      applyInstrument();
+    }
   }
   state.lastTrade = payload.lastTrade || null;
   state.quote = payload.quote || null;
@@ -829,6 +1207,12 @@ function applyStatePayload(payload) {
   state.valueAreaLevels = Array.isArray(payload.valueAreaLevels) ? payload.valueAreaLevels : [];
   state.previousValueArea = payload.previousValueArea || null;
   state.sessionProfiles = Array.isArray(payload.sessionProfiles) ? payload.sessionProfiles : [];
+  const nextSessionKey = activeSessionKeyFromPayload(payload);
+  if (nextSessionKey) {
+    const changed = Boolean(state.activeSessionKey) && nextSessionKey !== state.activeSessionKey;
+    state.activeSessionKey = nextSessionKey;
+    if (changed && state.mode === 'tpo') loadTpoData();
+  }
   if (Number.isFinite(Number(payload.barPeriod)) && Number(payload.barPeriod) > 0) {
     const nextPeriod = Number(payload.barPeriod);
     if (nextPeriod !== state.barPeriod) {
@@ -847,7 +1231,11 @@ function applyStatePayload(payload) {
 
 function handleSnapshot(snapshot) {
   if (!snapshot || typeof snapshot !== 'object') return;
-  state.instrument = snapshot.instrument || null;
+  const nextInstrument = snapshot.instrument || null;
+  const nextKey = instrumentKeyFor(nextInstrument);
+  const instrumentChanged = nextKey !== state.instrumentKey;
+  state.instrument = nextInstrument;
+  state.instrumentKey = nextKey;
   state.lastTrade = snapshot.lastTrade || null;
   state.quote = snapshot.quote || null;
   state.providerStatus = snapshot.status || null;
@@ -855,15 +1243,19 @@ function handleSnapshot(snapshot) {
   state.valueAreaLevels = Array.isArray(snapshot.valueAreaLevels) ? snapshot.valueAreaLevels : [];
   state.previousValueArea = snapshot.previousValueArea || null;
   state.sessionProfiles = Array.isArray(snapshot.sessionProfiles) ? snapshot.sessionProfiles : [];
+  const nextSessionKey = activeSessionKeyFromPayload(snapshot);
+  if (nextSessionKey) state.activeSessionKey = nextSessionKey;
   if (Number.isFinite(Number(snapshot.barPeriod))) state.barPeriod = Number(snapshot.barPeriod);
   if (Number.isFinite(Number(snapshot.serverTime))) state.serverTime = Number(snapshot.serverTime);
   if (Number.isFinite(Number(snapshot.seq))) state.lastSnapshotSeq = Number(snapshot.seq);
-  if (state.instrument) applyInstrument();
+  if (state.instrument && instrumentChanged) applyInstrument();
   applyBarPeriodNote();
   resetBars(snapshot.bars || []);
   updatePriceLine();
   applyValueArea();
   renderQuoteAndStatus();
+  if (state.mode === 'footprint') loadFootprintData();
+  else if (state.mode === 'tpo') loadTpoData();
 }
 
 function handleMessage(raw) {
@@ -885,7 +1277,289 @@ function handleMessage(raw) {
   }
   if (message.type === 'state') {
     applyStatePayload(message.state);
+    return;
   }
+  if (message.type === 'footprint-bars') {
+    if (state.mode !== 'footprint' || !footprintRenderer) return;
+    const fp = state.settings.footprint;
+    if (Number(message.rotationTicks) !== fp.rotationTicks || message.source !== fp.source) return;
+    const incoming = Array.isArray(message.bars) ? message.bars : [];
+    if (incoming.length === 0) return;
+    const map = new Map(state.footprint.bars.map((bar) => [bar.seq, bar]));
+    for (const bar of incoming) map.set(bar.seq, bar);
+    state.footprint.bars = [...map.values()].sort((a, b) => a.seq - b.seq);
+    footprintRenderer.upsertBars(incoming);
+    updateOverlays();
+    return;
+  }
+  if (message.type === 'footprint-reset') {
+    if (state.mode === 'footprint') loadFootprintData();
+    return;
+  }
+  if (message.type === 'minutes') {
+    if (state.mode !== 'tpo') return;
+    for (const minute of Array.isArray(message.minutes) ? message.minutes : []) {
+      if (minute && Number.isFinite(Number(minute.time))) {
+        state.tpo.minutesByTime.set(Math.floor(Number(minute.time)), minute);
+      }
+    }
+    scheduleTpoRecompute();
+    return;
+  }
+  if (message.type === 'minutes-reset') {
+    if (state.mode === 'tpo') loadTpoData();
+  }
+}
+
+function getSetting(path) {
+  const [group, key] = path.split('.');
+  return state.settings[group]?.[key];
+}
+
+function withSetting(path, value) {
+  const [group, key] = path.split('.');
+  const next = {
+    footprint: { ...state.settings.footprint },
+    tpo: { ...state.settings.tpo },
+  };
+  next[group][key] = value;
+  return normalizeSettings(next);
+}
+
+function tpoLetterPriceLabel(ticks) {
+  const tickSize =
+    Number.isFinite(Number(state.instrument?.tickSize)) && Number(state.instrument.tickSize) > 0
+      ? Number(state.instrument.tickSize)
+      : 0.25;
+  const precision = precisionFor();
+  return `${ticks} tick${ticks === 1 ? '' : 's'} (${formatPriceValue(ticks * tickSize, precision)})`;
+}
+
+function buildSettingRow(field) {
+  const value = getSetting(field.key);
+  const label = `<label for="set-${field.key.replace('.', '-')}">${field.label}</label>`;
+  let control = '';
+  const id = `set-${field.key.replace('.', '-')}`;
+  if (field.type === 'checkbox') {
+    control = `<input id="${id}" type="checkbox" data-setting="${field.key}" ${value ? 'checked' : ''} />`;
+  } else if (field.type === 'select') {
+    const options = field.options
+      .map((option) => {
+        const optionValue = typeof option === 'object' ? option.value : option;
+        const optionLabel = typeof option === 'object' ? option.label : String(option);
+        return `<option value="${optionValue}" ${String(value) === String(optionValue) ? 'selected' : ''}>${optionLabel}</option>`;
+      })
+      .join('');
+    control = `<select id="${id}" data-setting="${field.key}">${options}</select>`;
+  } else {
+    const attrs = [
+      `id="${id}"`,
+      'type="number"',
+      `data-setting="${field.key}"`,
+      `value="${value}"`,
+      field.min !== undefined ? `min="${field.min}"` : '',
+      field.max !== undefined ? `max="${field.max}"` : '',
+      field.step !== undefined ? `step="${field.step}"` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    control = `<input ${attrs} />`;
+  }
+  return `<div class="setting-row">${label}${control}</div>`;
+}
+
+function settingsSchemaForMode(mode) {
+  if (mode === 'footprint') {
+    return [
+      {
+        title: 'Bar formation (price rotation)',
+        fields: [
+          { key: 'footprint.rotationTicks', label: 'Rotation ticks (N)', type: 'number', min: 1, max: 200, step: 1 },
+          { key: 'footprint.source', label: 'Trade classification', type: 'select', options: [
+            { value: 'rotation', label: 'Rotation (tick rule)' },
+            { value: 'rithmic', label: 'Rithmic bid/ask' },
+          ] },
+          { key: 'footprint.ticksPerRow', label: 'Display ticks per row', type: 'select', options: [
+            { value: 1, label: '1 tick' },
+            { value: 2, label: '2 ticks' },
+            { value: 4, label: '4 ticks' },
+            { value: 8, label: '8 ticks' },
+          ] },
+        ],
+        note: 'A new bar forms only after price rotates N ticks against the current bar extreme. Every price row always displays raw bid x ask volume.',
+      },
+      {
+        title: 'Bid x Ask profile background',
+        fields: [
+          { key: 'footprint.showProfile', label: 'Show bid/ask profile', type: 'checkbox' },
+          { key: 'footprint.profileColor', label: 'Profile coloring', type: 'select', options: [
+            { value: 'bidAsk', label: 'Bid / Ask' },
+            { value: 'strongSide', label: 'Strong side' },
+            { value: 'imbalance', label: 'Strong side (imbalance)' },
+            { value: 'volume', label: 'Volume shaded' },
+          ] },
+          { key: 'footprint.scaling', label: 'Scale/shade to max of', type: 'select', options: [
+            { value: 'bar', label: 'Bar' },
+            { value: 'visible', label: 'Visible' },
+            { value: 'chart', label: 'Chart' },
+          ] },
+          { key: 'footprint.contrast', label: 'Profile contrast', type: 'select', options: [
+            { value: 'linear', label: 'Linear' },
+            { value: 'low', label: 'Low contrast' },
+            { value: 'lower', label: 'Lower contrast' },
+            { value: 'lowest', label: 'Lowest contrast' },
+          ] },
+        ],
+      },
+      {
+        title: 'Bid x Ask text & imbalance',
+        fields: [
+          { key: 'footprint.textColor', label: 'Text coloring', type: 'select', options: [
+            { value: 'bidAsk', label: 'Bid / Ask' },
+            { value: 'strongSide', label: 'Strong side (same price)' },
+            { value: 'imbalance', label: 'Strong side (imbalance)' },
+            { value: 'mono', label: 'Constant' },
+          ] },
+          { key: 'footprint.imbalancePercent', label: 'Imbalance % of weak side', type: 'number', min: 100, max: 1000, step: 5 },
+          { key: 'footprint.weakSideMin', label: 'Weak-side minimum volume', type: 'number', min: 0, max: 100000, step: 1 },
+          { key: 'footprint.maxFontSize', label: 'Max font size', type: 'number', min: 8, max: 20, step: 1 },
+          { key: 'footprint.highlightPoc', label: 'Highlight volume POC', type: 'checkbox' },
+          { key: 'footprint.showCandle', label: 'Show narrow candle', type: 'checkbox' },
+          { key: 'footprint.showBarTitle', label: 'Show bar Volume/Delta/Time title', type: 'checkbox' },
+        ],
+      },
+    ];
+  }
+  if (mode === 'tpo') {
+    return [
+      {
+        title: 'Profiles & letters',
+        fields: [
+          { key: 'tpo.sessions', label: 'Sessions', type: 'select', options: [
+            { value: 'all', label: 'Evening + RTH (split)' },
+            { value: 'rth', label: 'RTH only' },
+            { value: 'evening', label: 'Evening only' },
+          ] },
+          { key: 'tpo.maxSessions', label: 'Max sessions shown', type: 'number', min: 1, max: 30, step: 1 },
+          { key: 'tpo.bracketMinutes', label: 'Minutes per letter', type: 'number', min: 1, max: 240, step: 1 },
+          { key: 'tpo.letterTicks', label: 'Letter price range', type: 'select', options: [
+            { value: 1, label: tpoLetterPriceLabel(1) },
+            { value: 2, label: tpoLetterPriceLabel(2) },
+            { value: 4, label: tpoLetterPriceLabel(4) },
+          ] },
+          { key: 'tpo.display', label: 'Display', type: 'select', options: [
+            { value: 'letters', label: 'Letters (blocks when too small)' },
+            { value: 'blocks', label: 'Blocks' },
+          ] },
+          { key: 'tpo.splitColumns', label: 'Split brackets into columns', type: 'checkbox' },
+          { key: 'tpo.colorMode', label: 'Coloring', type: 'select', options: [
+            { value: 'bracket', label: 'Bracket palette' },
+            { value: 'mono', label: 'Monochrome' },
+            { value: 'count', label: 'TPO count shading' },
+            { value: 'volume', label: 'Volume shading' },
+          ] },
+        ],
+      },
+      {
+        title: 'Value area & levels',
+        fields: [
+          { key: 'tpo.valueAreaMethod', label: 'Value area method', type: 'select', options: [
+            { value: 'A', label: 'Method A (two rows)' },
+            { value: 'B', label: 'Method B' },
+          ] },
+          { key: 'tpo.valueAreaPercent', label: 'Value area %', type: 'number', min: 50, max: 95, step: 1 },
+          { key: 'tpo.showPOC', label: 'Show TPO POC', type: 'checkbox' },
+          { key: 'tpo.showVA', label: 'Show TPO VAH/VAL', type: 'checkbox' },
+          { key: 'tpo.showSingles', label: 'Highlight singles', type: 'checkbox' },
+          { key: 'tpo.showVolumeBars', label: 'Show volume bars', type: 'checkbox' },
+          { key: 'tpo.showVolumeVA', label: 'Show volume POC/VA lines', type: 'checkbox' },
+          { key: 'tpo.showIB', label: 'Show Initial Balance', type: 'checkbox' },
+          { key: 'tpo.ibMinutes', label: 'Initial Balance minutes', type: 'number', min: 1, max: 240, step: 1 },
+          { key: 'tpo.showOR', label: 'Show Opening Range', type: 'checkbox' },
+          { key: 'tpo.orMinutes', label: 'Opening Range minutes', type: 'number', min: 1, max: 120, step: 1 },
+        ],
+      },
+    ];
+  }
+  return [];
+}
+
+function renderSettingsUI() {
+  if (!els.settingsBody) return;
+  const schema = settingsSchemaForMode(state.mode);
+  if (!schema.length) {
+    els.settingsBody.innerHTML =
+      '<div class="settings-note">Candle mode uses the existing one-minute chart with developing VPOC, VAH/VAL and per-session volume profiles.</div>';
+    return;
+  }
+  els.settingsBody.innerHTML = schema
+    .map(
+      (group) =>
+        `<div class="settings-group"><div class="settings-group-title">${group.title}</div>${group.fields
+          .map((field) => buildSettingRow(field))
+          .join('')}${group.note ? `<div class="settings-note">${group.note}</div>` : ''}</div>`,
+    )
+    .join('');
+}
+
+function handleSettingsChange(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const key = target.dataset.setting;
+  if (!key) return;
+  let value;
+  if (target instanceof HTMLInputElement) {
+    if (target.type === 'checkbox') value = target.checked;
+    else if (target.type === 'number') value = Number(target.value);
+    else value = target.value;
+  } else if (target instanceof HTMLSelectElement) {
+    const raw = target.value;
+    value = raw !== '' && Number.isFinite(Number(raw)) && /(Ticks|ticks|bracketMinutes|maxSessions|valueAreaMethod|sessions|display|colorMode|source|profileColor|textColor|scaling|contrast)/.test(key)
+      ? raw
+      : raw;
+    if (['footprint.ticksPerRow', 'tpo.letterTicks'].includes(key)) value = Number(raw);
+  } else {
+    return;
+  }
+  const previous = state.settings;
+  const next = withSetting(key, value);
+  state.settings = saveSettings(window.localStorage, next);
+  if (state.mode === 'footprint') {
+    const configChanged =
+      previous.footprint.rotationTicks !== state.settings.footprint.rotationTicks ||
+      previous.footprint.source !== state.settings.footprint.source;
+    if (configChanged) {
+      loadFootprintData();
+    } else if (footprintRenderer) {
+      footprintRenderer.setData({
+        bars: state.footprint.bars,
+        instrument: state.instrument,
+        settings: state.settings,
+        status: state.footprint.status,
+        preserveView: true,
+      });
+      updateOverlays();
+    }
+    applyBarPeriodNote();
+  } else if (state.mode === 'tpo') {
+    recomputeTpoProfiles();
+  }
+}
+
+function openSettingsPanel(open) {
+  if (!els.settingsPanel || !els.settingsToggle) return;
+  els.settingsPanel.hidden = !open;
+  els.settingsToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) renderSettingsUI();
+}
+
+function initModeRenderers() {
+  footprintRenderer = new FootprintChart(els.footprintCanvas, {
+    onHover: (info) => showModeTooltip(info?.text ?? null),
+  });
+  tpoRenderer = new TpoChart(els.tpoCanvas, {
+    onHover: (info) => showModeTooltip(info?.text ?? null),
+  });
 }
 
 function startPing() {
@@ -927,6 +1601,12 @@ function connect() {
     document.body.classList.remove('ws-down');
     startPing();
     renderQuoteAndStatus();
+    if (state.mode === 'footprint') {
+      const fp = state.settings.footprint;
+      sendWs({ type: 'footprint-subscribe', rotationTicks: fp.rotationTicks, source: fp.source });
+    } else if (state.mode === 'tpo') {
+      sendWs({ type: 'tpo-subscribe' });
+    }
   });
 
   ws.addEventListener('message', (event) => {
@@ -955,17 +1635,57 @@ function connect() {
 }
 
 function boot() {
+  state.settings = loadSettings(window.localStorage);
   initChart();
+  initModeRenderers();
   applyBarPeriodNote();
   renderQuoteAndStatus();
   updateSessionBadge();
+  if (els.modeSelect) {
+    els.modeSelect.addEventListener('change', () => setMode(els.modeSelect.value));
+  }
+  if (els.settingsToggle) {
+    els.settingsToggle.addEventListener('click', () => openSettingsPanel(els.settingsPanel?.hidden ?? true));
+  }
+  if (els.settingsClose) {
+    els.settingsClose.addEventListener('click', () => openSettingsPanel(false));
+  }
+  if (els.settingsReset) {
+    els.settingsReset.addEventListener('click', () => {
+      state.settings = saveSettings(window.localStorage, normalizeSettings(null));
+      renderSettingsUI();
+      if (state.mode === 'footprint') loadFootprintData();
+      else if (state.mode === 'tpo') recomputeTpoProfiles();
+      applyBarPeriodNote();
+    });
+  }
+  if (els.settingsBody) {
+    els.settingsBody.addEventListener('change', handleSettingsChange);
+  }
+  const resizeModes = () => {
+    if (state.mode === 'candle') scheduleValueAreaLabels();
+    else scheduleModeRender();
+  };
   if (typeof ResizeObserver === 'function') {
-    const observer = new ResizeObserver(() => scheduleValueAreaLabels());
+    const observer = new ResizeObserver(resizeModes);
     observer.observe(els.chart);
   }
-  window.addEventListener('resize', scheduleValueAreaLabels);
-  setInterval(updateFeedMeta, 1000);
+  window.addEventListener('resize', resizeModes);
+  let storedMode = 'candle';
+  try {
+    const rawMode = window.localStorage.getItem(MODE_STORAGE_KEY);
+    if (rawMode === 'footprint' || rawMode === 'tpo' || rawMode === 'candle') storedMode = rawMode;
+  } catch {
+    // ignore
+  }
+  els.chart.classList.add(`chart-mode-${storedMode}`);
+  state.mode = storedMode;
+  if (els.modeSelect) els.modeSelect.value = storedMode;
+  applyBarPeriodNote();
+  renderSettingsUI();
   connect();
+  if (storedMode !== 'candle') setMode(storedMode);
+  setInterval(updateFeedMeta, 1000);
 }
 
 boot();

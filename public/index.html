@@ -20,6 +20,17 @@
     </div>
   </header>
 
+  <div id="chart-toolbar" class="chart-toolbar">
+    <label class="toolbar-field" for="chart-mode-select">Chart</label>
+    <select id="chart-mode-select" class="toolbar-select" aria-label="Chart mode">
+      <option value="candle">Candle</option>
+      <option value="footprint">Footprint</option>
+      <option value="tpo">TPO</option>
+    </select>
+    <button id="settings-toggle" class="toolbar-button" type="button" aria-expanded="false" aria-controls="settings-panel">Settings</button>
+    <span id="mode-status" class="mode-status" aria-live="polite"></span>
+  </div>
+
   <section id="quote-strip" aria-label="Live quote summary">
     <div class="quote-item quote-primary">
       <div class="quote-label">Last Price</div>
@@ -58,11 +69,25 @@
       </div>
       <div id="ohlc-tooltip" hidden></div>
       <div id="stale-banner" class="stale-banner" hidden></div>
+      <div id="lw-chart" class="lw-chart"></div>
       <canvas id="profile-canvas" class="profile-canvas" aria-hidden="true"></canvas>
       <div id="va-labels" class="va-labels" aria-hidden="true"></div>
+      <canvas id="footprint-canvas" class="mode-canvas footprint-canvas" aria-label="Footprint chart"></canvas>
+      <canvas id="tpo-canvas" class="mode-canvas tpo-canvas" aria-label="TPO chart"></canvas>
     </div>
     <div id="last-bar" class="last-bar">&mdash;</div>
   </main>
+
+  <aside id="settings-panel" class="settings-panel" hidden aria-label="Chart settings">
+    <div class="settings-header">
+      <strong>Chart settings</strong>
+      <button id="settings-close" class="toolbar-button" type="button" aria-label="Close settings">Close</button>
+    </div>
+    <div id="settings-body" class="settings-body"></div>
+    <div class="settings-footer">
+      <button id="settings-reset" class="toolbar-button" type="button">Reset to defaults</button>
+    </div>
+  </aside>
 
   <script type="module" src="/app.js"></script>
 </body>

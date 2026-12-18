@@ -1,5 +1,8 @@
 import { decimalsForTickSize, priceToTicks, ticksToPrice } from './price.js';
 import type {
+  Aggressor,
+  FootprintMinute,
+  FootprintPriceCell,
   PreviousValueAreaSnapshot,
   ProfileSessionKind,
   ValueAreaBucket,
@@ -469,6 +472,143 @@ function mapToValueAreaLevels(
     }));
 }
 
+function cloneMinute(minute: FootprintMinute): FootprintMinute {
+  return {
+    ...minute,
+    levels: minute.levels
+      .map((cell) => ({ ...cell }))
+      .sort((a, b) => a.price - b.price),
+  };
+}
+
+function cellTotal(cell: FootprintPriceCell): number {
+  return cell.bidVolume + cell.askVolume + cell.neutralVolume;
+}
+
+interface MinuteMapMeta {
+  source: ValueAreaSource;
+  complete: boolean;
+}
+
+/** Convert seed buckets into canonical minute footprint records. */
+function buildMinuteMap(
+  buckets: ValueAreaBucket[] | undefined,
+  tickSize: number,
+  precision: number,
+  meta: MinuteMapMeta,
+): Map<number, FootprintMinute> {
+  const result = new Map<number, FootprintMinute>();
+  if (!Array.isArray(buckets)) return result;
+  for (const bucket of buckets) {
+    if (!bucket || !Number.isFinite(bucket.timeSec)) continue;
+    const time = Math.floor(bucket.timeSec);
+    if (time <= 0) continue;
+    const cellsByTick = new Map<number, FootprintPriceCell>();
+    const addCell = (cell: FootprintPriceCell): void => {
+      if (!Number.isFinite(cell.price) || cell.price <= 0) return;
+      const bid = Math.max(0, Number.isFinite(cell.bidVolume) ? cell.bidVolume : 0);
+      const ask = Math.max(0, Number.isFinite(cell.askVolume) ? cell.askVolume : 0);
+      const neutral = Math.max(0, Number.isFinite(cell.neutralVolume) ? cell.neutralVolume : 0);
+      if (bid + ask + neutral <= 0) return;
+      const tick = priceToTicks(cell.price, tickSize);
+      const existing = cellsByTick.get(tick);
+      if (existing) {
+        existing.bidVolume += bid;
+        existing.askVolume += ask;
+        existing.neutralVolume += neutral;
+        existing.bidTrades = (existing.bidTrades ?? 0) + (cell.bidTrades ?? 0);
+        existing.askTrades = (existing.askTrades ?? 0) + (cell.askTrades ?? 0);
+        existing.neutralTrades = (existing.neutralTrades ?? 0) + (cell.neutralTrades ?? 0);
+        existing.trades = (existing.trades ?? 0) + (cell.trades ?? 0);
+      } else {
+        cellsByTick.set(tick, {
+          price: ticksToPrice(tick, tickSize, precision),
+          bidVolume: bid,
+          askVolume: ask,
+          neutralVolume: neutral,
+          bidTrades: cell.bidTrades ?? 0,
+          askTrades: cell.askTrades ?? 0,
+          neutralTrades: cell.neutralTrades ?? 0,
+          trades: cell.trades ?? 0,
+        });
+      }
+    };
+    if (Array.isArray(bucket.cells) && bucket.cells.length > 0) {
+      for (const cell of bucket.cells) addCell(cell);
+    } else if (Array.isArray(bucket.levels)) {
+      for (const level of bucket.levels) {
+        if (!level || !Number.isFinite(level.price) || level.price <= 0) continue;
+        if (!Number.isFinite(level.volume) || level.volume <= 0) continue;
+        addCell({
+          price: level.price,
+          bidVolume: 0,
+          askVolume: 0,
+          neutralVolume: level.volume,
+          bidTrades: 0,
+          askTrades: 0,
+          neutralTrades: 0,
+          trades: 0,
+        });
+      }
+    }
+    if (cellsByTick.size === 0) continue;
+    const sortedTicks = [...cellsByTick.keys()].sort((a, b) => a - b);
+    const levels = sortedTicks.map((tick) => cellsByTick.get(tick) as FootprintPriceCell);
+    const minPrice = blocksToPrice(sortedTicks[0], tickSize, precision);
+    const maxPrice = blocksToPrice(sortedTicks[sortedTicks.length - 1], tickSize, precision);
+    const totalFromCells = levels.reduce((sum, cell) => sum + cellTotal(cell), 0);
+    const resolvedOpen = Number.isFinite(bucket.open) && (bucket.open as number) > 0 ? (bucket.open as number) : minPrice;
+    const resolvedHigh = Number.isFinite(bucket.high) && (bucket.high as number) > 0 ? (bucket.high as number) : maxPrice;
+    const resolvedLow = Number.isFinite(bucket.low) && (bucket.low as number) > 0 ? (bucket.low as number) : minPrice;
+    const resolvedClose =
+      Number.isFinite(bucket.close) && (bucket.close as number) > 0 ? (bucket.close as number) : maxPrice;
+    const existingMinute = result.get(time);
+    if (existingMinute) {
+      // Merge duplicate buckets for the same minute.
+      const merged = buildMinuteMap(
+        [
+          {
+            timeSec: time,
+            levels: [],
+            cells: [...existingMinute.levels, ...levels],
+            open: existingMinute.open,
+            high: Math.max(existingMinute.high, resolvedHigh),
+            low: Math.min(existingMinute.low, resolvedLow),
+            close: resolvedClose,
+            volume: existingMinute.volume + (Number.isFinite(bucket.volume) && (bucket.volume as number) > 0 ? (bucket.volume as number) : totalFromCells),
+            trades: existingMinute.trades + (Number.isFinite(bucket.trades) && (bucket.trades as number) > 0 ? (bucket.trades as number) : 0),
+          },
+        ],
+        tickSize,
+        precision,
+        meta,
+      );
+      const mergedMinute = merged.get(time);
+      if (mergedMinute) result.set(time, mergedMinute);
+      continue;
+    }
+    const volume =
+      Number.isFinite(bucket.volume) && (bucket.volume as number) >= 0 ? (bucket.volume as number) : totalFromCells;
+    result.set(time, {
+      time,
+      open: resolvedOpen,
+      high: Math.max(resolvedHigh, resolvedLow, resolvedOpen, resolvedClose),
+      low: Math.min(resolvedLow, resolvedHigh, resolvedOpen, resolvedClose),
+      close: resolvedClose,
+      volume,
+      trades: Number.isFinite(bucket.trades) && (bucket.trades as number) >= 0 ? (bucket.trades as number) : 0,
+      levels,
+      complete: meta.complete,
+      source: meta.source,
+    });
+  }
+  return result;
+}
+
+function blocksToPrice(tick: number, tickSize: number, precision: number): number {
+  return ticksToPrice(tick, tickSize, precision);
+}
+
 function buildVpocHistoryForSession(
   finalLevels: Map<number, number>,
   buckets: ValueAreaBucket[] | undefined,
@@ -574,6 +714,8 @@ export class VolumeProfileEngine {
   private previousSessionKey: string | null = null;
   private previousValueArea: PreviousValueAreaSnapshot | null = null;
   private readonly completedSessions = new Map<string, ValueAreaSessionProfile>();
+  private readonly completedMinutes = new Map<string, { session: SessionWindow; minutes: Map<number, FootprintMinute> }>();
+  private activeMinutes = new Map<number, FootprintMinute>();
   private totalVolume = 0;
   private complete = false;
   private coverageStartMs?: number;
@@ -690,7 +832,8 @@ export class VolumeProfileEngine {
     size: number,
     eventTimeMs: number,
     nowMs: number = this.now(),
-  ): { added: boolean; sessionChanged: boolean } {
+    aggressor: Aggressor = 'unknown',
+  ): { added: boolean; sessionChanged: boolean; minute?: FootprintMinute } {
     if (!Number.isFinite(price) || price <= 0) return { added: false, sessionChanged: false };
     if (!Number.isFinite(size) || size <= 0) return { added: false, sessionChanged: false };
     if (!Number.isFinite(eventTimeMs) || eventTimeMs <= 0) return { added: false, sessionChanged: false };
@@ -705,11 +848,104 @@ export class VolumeProfileEngine {
     const key = priceToTicks(price, this.tickSize);
     this.levels.set(key, (this.levels.get(key) ?? 0) + size);
     this.totalVolume += size;
+    const minute = this.applyTradeToActiveMinute(key, price, size, eventTimeMs, aggressor);
     const vpocPrice = this.vpocPriceFor(this.levels);
     if (vpocPrice !== null) this.recordVpocStep(eventTimeMs, vpocPrice);
     this.updatedAt = nowMs;
     this.invalidate();
-    return { added: true, sessionChanged };
+    return { added: true, sessionChanged, ...(minute ? { minute } : {}) };
+  }
+
+  private applyTradeToActiveMinute(
+    tick: number,
+    price: number,
+    size: number,
+    eventTimeMs: number,
+    aggressor: Aggressor,
+  ): FootprintMinute {
+    const timeSec = Math.floor(eventTimeMs / 60_000) * 60;
+    const roundedPrice = ticksToPrice(tick, this.tickSize, this.precision);
+    let minute = this.activeMinutes.get(timeSec);
+    if (!minute) {
+      minute = {
+        time: timeSec,
+        open: roundedPrice,
+        high: roundedPrice,
+        low: roundedPrice,
+        close: roundedPrice,
+        volume: 0,
+        trades: 0,
+        levels: [],
+        complete: false,
+        source: 'live',
+      };
+      this.activeMinutes.set(timeSec, minute);
+    }
+    minute.high = Math.max(minute.high, roundedPrice);
+    minute.low = Math.min(minute.low, roundedPrice);
+    minute.close = roundedPrice;
+    minute.volume += size;
+    minute.trades += 1;
+    let cell = minute.levels.find((level) => priceToTicks(level.price, this.tickSize) === tick);
+    if (!cell) {
+      cell = {
+        price: roundedPrice,
+        bidVolume: 0,
+        askVolume: 0,
+        neutralVolume: 0,
+        bidTrades: 0,
+        askTrades: 0,
+        neutralTrades: 0,
+        trades: 0,
+      };
+      minute.levels.push(cell);
+    }
+    if (aggressor === 'buy') {
+      cell.askVolume += size;
+      cell.askTrades = (cell.askTrades ?? 0) + 1;
+    } else if (aggressor === 'sell') {
+      cell.bidVolume += size;
+      cell.bidTrades = (cell.bidTrades ?? 0) + 1;
+    } else {
+      cell.neutralVolume += size;
+      cell.neutralTrades = (cell.neutralTrades ?? 0) + 1;
+    }
+    cell.trades = (cell.trades ?? 0) + 1;
+    const out = cloneMinute(minute);
+    if (this.activeSession) {
+      out.sessionKey = this.activeSession.sessionKey;
+      out.sessionKind = this.activeSession.kind;
+      out.sessionDate = this.activeSession.sessionDate;
+      out.sessionStartMs = this.activeSession.sessionStartMs;
+      out.sessionEndMs = this.activeSession.sessionEndMs;
+    }
+    return out;
+  }
+
+  /** Canonical minute footprint data for TPO charts (native profiles + live trades). */
+  getFootprintMinutes(fromSec = 0, toSec = Number.POSITIVE_INFINITY): FootprintMinute[] {
+    const byTime = new Map<number, FootprintMinute>();
+    const tagSession = (minute: FootprintMinute, session: SessionWindow): FootprintMinute => ({
+      ...cloneMinute(minute),
+      sessionKey: session.sessionKey,
+      sessionKind: session.kind,
+      sessionDate: session.sessionDate,
+      sessionStartMs: session.sessionStartMs,
+      sessionEndMs: session.sessionEndMs,
+    });
+    for (const entry of this.completedMinutes.values()) {
+      for (const [time, minute] of entry.minutes) {
+        if (time < fromSec || time > toSec) continue;
+        byTime.set(time, tagSession(minute, entry.session));
+      }
+    }
+    if (this.activeSession) {
+      for (const [time, minute] of this.activeMinutes) {
+        if (time < fromSec || time > toSec) continue;
+        byTime.set(time, tagSession(minute, this.activeSession));
+      }
+    }
+    return [...byTime.keys()].sort((a, b) => a - b).map((time) => byTime.get(time) as FootprintMinute);
   }
 
   /** Replace the active profile with a session seed (startup/reconnect view). */
@@ -729,6 +965,11 @@ export class VolumeProfileEngine {
     this.activeSession = cloneSession(session);
     this.activeKey = session.sessionKey;
     this.completedSessions.delete(session.sessionKey);
+    this.completedMinutes.delete(session.sessionKey);
+    this.activeMinutes = buildMinuteMap(input.buckets, this.tickSize, this.precision, {
+      source: input.source,
+      complete: input.complete,
+    });
     const normalized = normalizeLevelsMap(input.levels, this.tickSize);
     this.levels.clear();
     for (const [tick, volume] of normalized.map) this.levels.set(tick, volume);
@@ -758,11 +999,24 @@ export class VolumeProfileEngine {
     const calculated = calculateValueArea(normalized.map, this.tickSize, this.valueAreaPercent);
     if (!calculated || normalized.totalVolume <= 0) {
       this.completedSessions.delete(input.session.sessionKey);
+      this.completedMinutes.delete(input.session.sessionKey);
       if (input.previous) {
         this.previousValueArea = null;
         this.previousSessionKey = null;
       }
       return;
+    }
+    const minuteMap = buildMinuteMap(input.buckets, this.tickSize, this.precision, {
+      source: input.source,
+      complete: input.complete,
+    });
+    if (minuteMap.size > 0) {
+      this.completedMinutes.set(input.session.sessionKey, {
+        session: cloneSession(input.session),
+        minutes: minuteMap,
+      });
+    } else {
+      this.completedMinutes.delete(input.session.sessionKey);
     }
     const fallbackTimeMs = Math.max(
       input.session.sessionStartMs,
@@ -902,6 +1156,7 @@ export class VolumeProfileEngine {
     if (!session) return;
     if (this.levels.size === 0 || this.totalVolume <= 0) {
       this.completedSessions.delete(session.sessionKey);
+      this.completedMinutes.delete(session.sessionKey);
       this.previousValueArea = null;
       this.previousSessionKey = null;
       return;
@@ -909,9 +1164,18 @@ export class VolumeProfileEngine {
     const calculated = calculateValueArea(this.levels, this.tickSize, this.valueAreaPercent);
     if (!calculated) {
       this.completedSessions.delete(session.sessionKey);
+      this.completedMinutes.delete(session.sessionKey);
       this.previousValueArea = null;
       this.previousSessionKey = null;
       return;
+    }
+    if (this.activeMinutes.size > 0) {
+      this.completedMinutes.set(session.sessionKey, {
+        session: cloneSession(session),
+        minutes: this.activeMinutes,
+      });
+    } else {
+      this.completedMinutes.delete(session.sessionKey);
     }
     const profile: ValueAreaSessionProfile = {
       sessionKey: session.sessionKey,
@@ -956,6 +1220,7 @@ export class VolumeProfileEngine {
     this.source = 'live';
     this.updatedAt = nowMs;
     this.vpocHistory = [];
+    this.activeMinutes = new Map();
   }
 
   private invalidate(): void {
