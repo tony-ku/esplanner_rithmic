@@ -11,6 +11,9 @@ import type {
   FootprintPriceCell,
   FootprintTick,
   Instrument,
+  MboOrderEvent,
+  MboSnapshotFrame,
+  MboStatus,
   PlantState,
   ProviderError,
   ProviderState,
@@ -34,9 +37,12 @@ import {
   type VolumeProfileSlice,
 } from '../provider.js';
 import {
+  decodeDepthByOrder,
+  decodeDepthByOrderSnapshot,
   decodeFrontMonthContract,
   decodeLastTrade,
   decodeOrderBook,
+  isDepthByOrderTerminalFrame,
   decodeReferenceData,
   decodeTickBarReplay,
   decodeTimeBar,
@@ -56,6 +62,8 @@ import {
   ALL_MARKET_DATA_BITS,
   INFRA_TYPE,
   REQUEST_ACTION,
+  buildDepthByOrderSnapshotPayload,
+  buildDepthByOrderUpdatesPayload,
   buildFrontMonthPayload,
   buildMarketDataUpdatePayload,
   buildReferenceDataPayload,
@@ -92,6 +100,8 @@ export interface RProtocolProviderOptions {
   historyMaxPages?: number;
   historyWaitMs?: number;
   liveTimeBars?: boolean;
+  /** Subscribe to Depth-by-Order (MBO) on the Ticker Plant when entitled. */
+  mboEnabled?: boolean;
   /** Internal/test hint: a 207 page at/above this size is treated as capped. */
   tickReplayPageHint?: number;
 }
@@ -134,6 +144,16 @@ function toProviderException(error: unknown, fallbackCode: string, fallbackRetry
 
 function errorAt(error: ProviderException): ProviderError {
   return error.toProviderError();
+}
+
+function compareDecimalStrings(a: string, b: string): number {
+  try {
+    const ba = BigInt(a);
+    const bb = BigInt(b);
+    return ba < bb ? -1 : ba > bb ? 1 : 0;
+  } catch {
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
 }
 
 export class RProtocolProvider implements MarketDataProvider {
@@ -179,11 +199,29 @@ export class RProtocolProvider implements MarketDataProvider {
   private readonly historyWaiters = new Set<() => void>();
   private readonly replayCollectors = new Map<string, ReplayCollector>();
   private readonly streamCollectors = new Map<string, StreamCollector>();
+  private readonly mboEnabled: boolean;
+  private mboGeneration = 0;
+  private mboSubscribing = false;
+  private mboSubscribed = false;
+  private mboSyncing = false;
+  private mboSnapshotRequestId?: string;
+  private mboSnapshotFrames: MboSnapshotFrame[] = [];
+  private mboBufferedBatches: Array<{ sequence?: string; updates: MboOrderEvent[] }> = [];
+  private mboSnapshotSequence?: string;
+  private mboLastSequence?: string;
+  private mboSnapshotTimer?: ReturnType<typeof setTimeout>;
+  private mboResyncTimer?: ReturnType<typeof setTimeout>;
+  private mboStatus: MboStatus;
   private status: ProviderStatus;
 
   constructor(options: RProtocolProviderOptions) {
     this.opts = options;
     this.logger = options.logger.child('rprotocol');
+    this.mboEnabled = options.mboEnabled === true;
+    this.mboStatus = {
+      state: this.mboEnabled ? 'connecting' : 'disabled',
+      ordersCount: 0,
+    };
 
     const loginBase = {
       user: options.user,
@@ -325,6 +363,7 @@ export class RProtocolProvider implements MarketDataProvider {
   async stop(): Promise<void> {
     if (this.stopping) return;
     this.stopping = true;
+    this.resetMboState();
     this.rejectAllCollectors(new ProviderException('STOPPED', 'Provider stopped', false));
     this.notifyHistoryWaiters();
 
@@ -1186,6 +1225,8 @@ export class RProtocolProvider implements MarketDataProvider {
       this.bookValue = snapshot;
       this.bus.emit({ type: 'book', book: snapshot });
     }
+    this.resetMboState();
+    if (this.mboEnabled) this.emitMboStatus('stale', 'Ticker stream disconnected');
     this.recomputeStatus();
   }
 
@@ -1232,6 +1273,7 @@ export class RProtocolProvider implements MarketDataProvider {
       this.scheduleGapBackfill();
     }
 
+    void this.startMbo();
     void this.ensureHistoryLiveBars();
     this.recomputeStatus();
   }
@@ -1380,6 +1422,250 @@ export class RProtocolProvider implements MarketDataProvider {
     }
     if (frame.templateId === 156) {
       this.handleOrderBook(message);
+    }
+    if (frame.templateId === 116) {
+      this.handleMboSnapshotFrame(message);
+      return;
+    }
+    if (frame.templateId === 160) {
+      this.handleMboUpdate(message);
+    }
+  }
+
+  private emitMboStatus(state: MboStatus['state'], detail?: string): void {
+    const status: MboStatus = {
+      state,
+      ...(this.targetSymbol ? { symbol: this.targetSymbol } : {}),
+      ...(this.targetExchange ? { exchange: this.targetExchange } : {}),
+      ...(this.mboLastSequence ? { sequence: this.mboLastSequence } : {}),
+      ordersCount: this.mboStatus.ordersCount,
+      ...(detail ? { detail } : {}),
+    };
+    this.mboStatus = status;
+    this.bus.emit({ type: 'mboStatus', status: { ...status } });
+  }
+
+  private clearMboSnapshotTimer(): void {
+    if (this.mboSnapshotTimer) {
+      clearTimeout(this.mboSnapshotTimer);
+      this.mboSnapshotTimer = undefined;
+    }
+  }
+
+  private clearMboResyncTimer(): void {
+    if (this.mboResyncTimer) {
+      clearTimeout(this.mboResyncTimer);
+      this.mboResyncTimer = undefined;
+    }
+  }
+
+  private resetMboState(): void {
+    this.mboGeneration += 1;
+    this.clearMboSnapshotTimer();
+    this.clearMboResyncTimer();
+    this.mboSubscribing = false;
+    this.mboSubscribed = false;
+    this.mboSyncing = false;
+    this.mboSnapshotRequestId = undefined;
+    this.mboSnapshotFrames = [];
+    this.mboBufferedBatches = [];
+    this.mboSnapshotSequence = undefined;
+    this.mboLastSequence = undefined;
+  }
+
+  private resetMboSnapshotTimer(): void {
+    this.clearMboSnapshotTimer();
+    this.mboSnapshotTimer = setTimeout(() => {
+      this.mboSnapshotTimer = undefined;
+      if (!this.mboSyncing || this.stopping) return;
+      this.logger.warn('Depth-by-order snapshot timed out');
+      this.mboSyncing = false;
+      this.mboSubscribed = false;
+      this.mboSnapshotRequestId = undefined;
+      this.mboSnapshotFrames = [];
+      this.mboBufferedBatches = [];
+      this.emitMboStatus('stale', 'Depth-by-order snapshot timed out');
+      this.scheduleMboResync(3000);
+    }, 30000);
+    this.mboSnapshotTimer.unref?.();
+  }
+
+  private scheduleMboResync(delayMs = 3000): void {
+    if (!this.mboEnabled || this.stopping || this.mboResyncTimer) return;
+    this.mboResyncTimer = setTimeout(() => {
+      this.mboResyncTimer = undefined;
+      if (this.stopping) return;
+      void this.startMbo();
+    }, Math.max(100, delayMs));
+    this.mboResyncTimer.unref?.();
+  }
+
+  private async startMbo(): Promise<void> {
+    if (!this.mboEnabled) {
+      if (this.mboStatus.state !== 'disabled') this.emitMboStatus('disabled');
+      return;
+    }
+    if (!this.targetSymbol || !this.targetExchange || this.stopping) return;
+    if (this.mboSubscribing) return;
+    this.resetMboState();
+    const generation = this.mboGeneration;
+    this.mboSubscribing = true;
+    this.emitMboStatus('connecting');
+    try {
+      const symbol = this.targetSymbol;
+      const exchange = this.targetExchange;
+      const ack = await this.ticker.request(
+        'RequestDepthByOrderUpdates',
+        buildDepthByOrderUpdatesPayload({
+          symbol,
+          exchange,
+          request: REQUEST_ACTION.SUBSCRIBE,
+        }),
+        { expectTemplateId: 118, timeoutMs: this.opts.requestTimeoutMs ?? 15000 },
+      );
+      if (generation !== this.mboGeneration || this.stopping) return;
+      assertRpSuccess(ack.rp_code, 'Depth-by-order subscription');
+      this.mboSubscribed = true;
+      this.mboSyncing = true;
+      this.mboSnapshotFrames = [];
+      this.mboBufferedBatches = [];
+      this.mboSnapshotSequence = undefined;
+      this.emitMboStatus('syncing');
+      const requestId = this.ticker.allocateRequestId('dbo-snap');
+      this.mboSnapshotRequestId = requestId;
+      this.resetMboSnapshotTimer();
+      await this.ticker.sendWithRequestId(
+        'RequestDepthByOrderSnapshot',
+        buildDepthByOrderSnapshotPayload({ symbol, exchange }),
+        requestId,
+      );
+      this.logger.info('Subscribed to depth-by-order updates; snapshot requested', { symbol, exchange });
+    } catch (error) {
+      if (generation !== this.mboGeneration || this.stopping) return;
+      const pe = toProviderException(error, 'MBO_SUBSCRIBE_FAILED', true);
+      this.mboSubscribed = false;
+      this.mboSyncing = false;
+      this.mboSnapshotRequestId = undefined;
+      this.clearMboSnapshotTimer();
+      this.logger.warn('Depth-by-order subscription failed; MBO unavailable', {
+        code: pe.code,
+        error: pe.message,
+      });
+      this.emitMboStatus('unavailable', pe.message);
+    } finally {
+      if (generation === this.mboGeneration) this.mboSubscribing = false;
+    }
+  }
+
+  private handleMboSnapshotFrame(raw: ProtoObject): void {
+    if (!this.mboEnabled) return;
+    const msgId =
+      Array.isArray(raw.user_msg) && raw.user_msg.length > 0 ? String(raw.user_msg[0]) : undefined;
+    if (this.mboSnapshotRequestId && msgId && msgId !== this.mboSnapshotRequestId) return;
+    const terminal = isDepthByOrderTerminalFrame(raw);
+    try {
+      if (terminal) {
+        this.clearMboSnapshotTimer();
+        const rp = rpCodeArray(raw.rp_code);
+        const decodedTerminal = decodeDepthByOrderSnapshot(raw);
+        this.mboSnapshotRequestId = undefined;
+        if (!isRpSuccess(rp) && rp[0] !== '7') {
+          const failure = rpFailure(rp, 'Depth-by-order snapshot failed', true);
+          this.mboSyncing = false;
+          this.mboSubscribed = false;
+          this.mboSnapshotFrames = [];
+          this.mboBufferedBatches = [];
+          this.logger.warn('Depth-by-order snapshot rejected; MBO unavailable', {
+            code: failure.code,
+            error: failure.message,
+          });
+          this.emitMboStatus('unavailable', failure.message);
+          return;
+        }
+        if (!this.mboSyncing) return;
+        const snapshotSequence = decodedTerminal.sequence ?? this.mboSnapshotSequence;
+        let lastSequence = snapshotSequence;
+        const appliedUpdates: MboOrderEvent[] = [];
+        for (const batch of this.mboBufferedBatches) {
+          if (batch.sequence && snapshotSequence) {
+            if (compareDecimalStrings(batch.sequence, snapshotSequence) <= 0) continue;
+          }
+          appliedUpdates.push(...batch.updates);
+          if (
+            batch.sequence &&
+            (!lastSequence || compareDecimalStrings(batch.sequence, lastSequence) > 0)
+          ) {
+            lastSequence = batch.sequence;
+          }
+        }
+        const frames = this.mboSnapshotFrames;
+        this.mboSnapshotFrames = [];
+        this.mboBufferedBatches = [];
+        this.mboSnapshotSequence = undefined;
+        this.mboLastSequence = lastSequence;
+        this.mboSyncing = false;
+        const symbol = this.targetSymbol ?? decodedTerminal.symbol;
+        const exchange = this.targetExchange ?? decodedTerminal.exchange;
+        this.bus.emit({
+          type: 'mboSnapshot',
+          symbol,
+          exchange,
+          frames,
+          ...(lastSequence ? { sequence: lastSequence } : {}),
+          updates: appliedUpdates,
+          timeMs: Date.now(),
+        });
+        this.logger.info('Depth-by-order snapshot applied', {
+          levels: frames.length,
+          bufferedUpdates: appliedUpdates.length,
+          sequence: lastSequence ?? null,
+        });
+        this.emitMboStatus('synced');
+        return;
+      }
+      if (!this.mboSyncing) return;
+      const decoded = decodeDepthByOrderSnapshot(raw);
+      if (decoded.sequence) this.mboSnapshotSequence = decoded.sequence;
+      if (!decoded.side || decoded.price === undefined || decoded.price <= 0) return;
+      this.mboSnapshotFrames.push({
+        ...(decoded.sequence ? { sequence: decoded.sequence } : {}),
+        side: decoded.side,
+        price: decoded.price,
+        orders: decoded.orders,
+      });
+      this.resetMboSnapshotTimer();
+    } catch (error) {
+      this.logger.warn('Failed to process DepthByOrder snapshot frame', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private handleMboUpdate(raw: ProtoObject): void {
+    if (!this.mboEnabled) return;
+    try {
+      const decoded = decodeDepthByOrder(raw);
+      if (!this.matchesTarget(decoded.symbol, decoded.exchange)) return;
+      if (decoded.updates.length === 0) return;
+      if (this.mboSyncing) {
+        this.mboBufferedBatches.push({ sequence: decoded.sequence, updates: decoded.updates });
+        return;
+      }
+      if (!this.mboSubscribed) return;
+      if (decoded.sequence && this.mboLastSequence) {
+        if (compareDecimalStrings(decoded.sequence, this.mboLastSequence) <= 0) return;
+      }
+      if (decoded.sequence) this.mboLastSequence = decoded.sequence;
+      this.bus.emit({
+        type: 'mboUpdate',
+        updates: decoded.updates,
+        ...(decoded.sequence ? { sequence: decoded.sequence } : {}),
+        timeMs: decoded.timeMs ?? Date.now(),
+      });
+    } catch (error) {
+      this.logger.warn('Failed to process DepthByOrder update frame', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 

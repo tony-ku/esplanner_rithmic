@@ -11,6 +11,7 @@ import {
   priceToTicks,
   profileScale,
 } from './footprint-core.js';
+import { annotateFootprintMbo, describeFootprintMbo } from './mbo-core.js';
 
 const COLORS = {
   bg: '#150a24',
@@ -26,6 +27,8 @@ const COLORS = {
   violet: '#9d7bff',
   candleUp: '#7ee787',
   candleDown: '#ff6b8a',
+  absorb: '#5fe1e8',
+  exhaust: '#ff9f43',
 };
 
 const AXIS_WIDTH = 78;
@@ -35,6 +38,22 @@ const MAX_BAR_WIDTH = 560;
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+function fillRoundedRect(ctx, x, y, width, height, radius) {
+  const r = Math.max(0, Math.min(radius, width / 2, height / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + width - r, y);
+  ctx.quadraticCurveTo(x + width, y, x + width, y + r);
+  ctx.lineTo(x + width, y + height - r);
+  ctx.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
+  ctx.lineTo(x + r, y + height);
+  ctx.quadraticCurveTo(x, y + height, x, y + height - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+  ctx.fill();
 }
 
 export class FootprintChart {
@@ -47,6 +66,7 @@ export class FootprintChart {
     this.instrument = null;
     this.settings = null;
     this.status = null;
+    this.mboIndex = null;
     this.barOffsetFromEnd = 0;
     this.barWidth = null;
     this.priceTopRow = null;
@@ -81,14 +101,22 @@ export class FootprintChart {
     canvas.removeEventListener('dblclick', this._onDblClick);
   }
 
-  setData({ bars, instrument, settings, status, preserveView = false }) {
+  setData({ bars, instrument, settings, status, preserveView = false, mboIndex }) {
     this.instrument = instrument ?? this.instrument;
     this.settings = settings ?? this.settings;
     this.status = status ?? this.status;
+    if (mboIndex !== undefined) this.mboIndex = mboIndex;
     this.bars = Array.isArray(bars) ? [...bars].sort((a, b) => a.seq - b.seq) : [];
     this.barBySeq = new Map(this.bars.map((bar) => [bar.seq, bar]));
     if (!preserveView) this.barOffsetFromEnd = 0;
     this.clampView();
+    this.render();
+  }
+
+  /** Update the MBO activity index and repaint MBO absorption/exhaustion overlays. */
+  setMboActivity(index) {
+    this.mboIndex = index ?? null;
+    for (const bar of this.bars) delete bar._fp;
     this.render();
   }
 
@@ -185,15 +213,36 @@ export class FootprintChart {
 
   prepareBar(bar) {
     const tickSize = this.tickSize();
-    const group = this.settings?.footprint?.ticksPerRow ?? 1;
+    const fpSettings = this.settings?.footprint ?? {};
+    const group = fpSettings.ticksPerRow ?? 1;
     const displayRows = buildFootprintDisplayRows(bar, tickSize, group);
-    const annotated = annotateImbalances(displayRows, {
-      imbalancePercent: this.settings?.footprint?.imbalancePercent ?? 175,
-      weakSideMin: this.settings?.footprint?.weakSideMin ?? 25,
+    const withMbo =
+      fpSettings.showMboOverlay !== false && this.mboIndex
+        ? annotateFootprintMbo(displayRows, {
+            bar,
+            index: this.mboIndex,
+            tickSize,
+            ticksPerRow: group,
+            minVolume: fpSettings.mboMinVolume ?? 10,
+          })
+        : displayRows.map((row) => ({ ...row, mbo: null }));
+    const annotated = annotateImbalances(withMbo, {
+      imbalancePercent: fpSettings.imbalancePercent ?? 175,
+      weakSideMin: fpSettings.weakSideMin ?? 25,
     });
     const stats = computeFootprintStats(annotated);
     const maxRowVolume = Math.max(1, stats.maxRowVolume || 1);
-    bar._fp = { displayRows: annotated, stats, maxRowVolume };
+    let mboSignalCount = 0;
+    let mboMaxBadges = 0;
+    for (const row of annotated) {
+      if (!row.mbo) continue;
+      const count = (row.mbo.absorption ? 1 : 0) + (row.mbo.exhaustion ? 1 : 0);
+      if (count > 0) {
+        mboSignalCount += 1;
+        mboMaxBadges = Math.max(mboMaxBadges, Math.min(2, count));
+      }
+    }
+    bar._fp = { displayRows: annotated, stats, maxRowVolume, mboSignalCount, mboMaxBadges };
     return bar._fp;
   }
 
@@ -220,7 +269,7 @@ export class FootprintChart {
     const tickSize = this.tickSize();
     const precision = this.precision();
     const group = Math.max(1, Math.floor(settings.ticksPerRow ?? 1));
-    const bottomAxis = 34;
+    const bottomAxis = 46;
     const topPad = settings.showBarTitle === false ? 8 : 38;
     const geometry = this.geometryForWidth(cssWidth);
     const { slotWidth, plotLeft, plotRight, plotWidth, rightMarginPx, visibleCount } = geometry;
@@ -354,15 +403,31 @@ export class FootprintChart {
       }
     }
 
-    const halfWidth = (slotWidth - 26) / 2;
     const scaleBasis = settings.scaling ?? 'bar';
+    let visibleSignalCount = 0;
 
     for (let slot = 0; slot < visibleBars.length; slot += 1) {
       const bar = visibleBars[slot];
       const prepared = bar._fp ?? this.prepareBar(bar);
       const { displayRows } = prepared;
       const slotLeft = plotLeft + slot * slotWidth;
-      const barCenter = slotLeft + (slotWidth - 14) / 2 + 3;
+      const overlayEnabled = settings.showMboOverlay !== false;
+      const maxBadges = overlayEnabled ? Math.min(2, Number(prepared.mboMaxBadges) || 0) : 0;
+      const stackedBadges = maxBadges > 1 && pxPerRow >= 24;
+      const useBadgeCodes = maxBadges > 0 && slotWidth >= 124 && pxPerRow >= 16;
+      const badgeHeight = stackedBadges
+        ? clamp((pxPerRow - 4) / 2, 10, 16)
+        : clamp(pxPerRow * 0.65, 12, 18);
+      const badgeWidth = useBadgeCodes ? 30 : badgeHeight;
+      const badgeFont = useBadgeCodes
+        ? clamp(badgeHeight * 0.62, 8, 10)
+        : clamp(badgeHeight * 0.72, 9, 12);
+      const mboGutter = maxBadges > 0 ? badgeWidth + 10 : 0;
+      const contentLeft = slotLeft + 3 + mboGutter;
+      const contentRight = slotLeft + slotWidth - 12;
+      const columnWidth = Math.max(20, contentRight - contentLeft);
+      const halfWidth = Math.max(8, (columnWidth - 6) / 2);
+      const barCenter = (contentLeft + contentRight) / 2;
       const maxVol =
         scaleBasis === 'visible'
           ? visibleMaxVolume
@@ -441,6 +506,26 @@ export class FootprintChart {
           }
         }
 
+        // MBO absorption / exhaustion row markers.
+        if (settings.showMboOverlay !== false && row.mbo) {
+          const mbo = row.mbo;
+          if (mbo.absorption || mbo.exhaustion) visibleSignalCount += 1;
+          const absorbScore = clamp(Number(mbo.absorptionScore) || 0, 0, 1);
+          const exhaustScore = clamp(Number(mbo.exhaustionScore) || 0, 0, 1);
+          if (mbo.absorption) {
+            ctx.fillStyle = `rgba(95, 225, 232, ${0.07 + 0.10 * absorbScore})`;
+            ctx.fillRect(slotLeft + 2, rowTop + 0.5, slotWidth - 4, rowHeight - 1);
+            ctx.fillStyle = COLORS.absorb;
+            ctx.fillRect(slotLeft + 2, rowTop + 1, 3, Math.max(1, rowHeight - 2));
+          }
+          if (mbo.exhaustion) {
+            ctx.fillStyle = `rgba(255, 159, 67, ${0.07 + 0.11 * exhaustScore})`;
+            ctx.fillRect(slotLeft + 2, rowTop + 0.5, slotWidth - 4, rowHeight - 1);
+            ctx.fillStyle = COLORS.exhaust;
+            ctx.fillRect(slotLeft + 5, rowTop + 1, 2, Math.max(1, rowHeight - 2));
+          }
+        }
+
         // Row separator.
         ctx.strokeStyle = 'rgba(74, 35, 82, 0.45)';
         ctx.lineWidth = 1;
@@ -463,19 +548,60 @@ export class FootprintChart {
           ctx.fill();
         }
 
+        // High-contrast MBO signal badges at the left edge of the row.
+        if (settings.showMboOverlay !== false && row.mbo && maxBadges > 0) {
+          const mbo = row.mbo;
+          const badges = [];
+          if (mbo.absorption) badges.push({ code: useBadgeCodes ? 'ABS' : 'A', color: COLORS.absorb });
+          if (mbo.exhaustion) badges.push({ code: useBadgeCodes ? 'EXH' : 'X', color: COLORS.exhaust });
+          const shown = stackedBadges ? badges.slice(0, 2) : badges.slice(0, 1);
+          if (shown.length > 0) {
+            const gap = 2;
+            const totalHeight = shown.length * badgeHeight + (shown.length - 1) * gap;
+            let badgeY = yCenter - totalHeight / 2;
+            const badgeX = slotLeft + 4;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.font = `800 ${badgeFont}px ui-monospace, Consolas, monospace`;
+            for (const badge of shown) {
+              ctx.fillStyle = badge.color;
+              fillRoundedRect(ctx, badgeX, badgeY, badgeWidth, badgeHeight, Math.min(4, badgeHeight / 3));
+              ctx.strokeStyle = 'rgba(18, 10, 30, 0.55)';
+              ctx.lineWidth = 1;
+              ctx.stroke();
+              ctx.fillStyle = '#140b20';
+              ctx.fillText(badge.code, badgeX + badgeWidth / 2, badgeY + badgeHeight / 2 + 0.5);
+              badgeY += badgeHeight + gap;
+            }
+          }
+        }
+
         // Bid x Ask text — always rendered for every price row.
-        const fontSize = clamp(pxPerRow * 0.62, 7, settings.maxFontSize ?? 12);
-        ctx.font = `${fontSize}px ui-monospace, Consolas, "Cascadia Mono", monospace`;
-        ctx.textBaseline = 'middle';
+        const textFont = (size) =>
+          `${size}px ui-monospace, Consolas, "Cascadia Mono", monospace`;
         const bidText = formatGridNumber(row.bidVolume);
         const askText = formatGridNumber(row.askVolume);
         const neutralSuffix = row.neutralVolume > 0 ? ` +${formatGridNumber(row.neutralVolume)}?` : '';
         const xText = ' x ';
-        const bidWidth = ctx.measureText(bidText).width;
-        const xWidth = ctx.measureText(xText).width;
-        const askWidth = ctx.measureText(askText).width;
-        const suffixWidth = neutralSuffix ? ctx.measureText(neutralSuffix).width : 0;
-        const totalWidth = bidWidth + xWidth + askWidth + suffixWidth;
+        let fontSize = clamp(pxPerRow * 0.62, 7, settings.maxFontSize ?? 12);
+        ctx.font = textFont(fontSize);
+        ctx.textBaseline = 'middle';
+        const measureParts = () => ({
+          bidWidth: ctx.measureText(bidText).width,
+          xWidth: ctx.measureText(xText).width,
+          askWidth: ctx.measureText(askText).width,
+          suffixWidth: neutralSuffix ? ctx.measureText(neutralSuffix).width : 0,
+        });
+        let parts = measureParts();
+        let totalWidth = parts.bidWidth + parts.xWidth + parts.askWidth + parts.suffixWidth;
+        const availableTextWidth = Math.max(18, columnWidth - 2);
+        if (totalWidth > availableTextWidth && fontSize > 7) {
+          fontSize = Math.max(7, (fontSize * availableTextWidth) / totalWidth);
+          ctx.font = textFont(fontSize);
+          parts = measureParts();
+          totalWidth = parts.bidWidth + parts.xWidth + parts.askWidth + parts.suffixWidth;
+        }
+        const { bidWidth, xWidth, askWidth, suffixWidth } = parts;
         let startX = barCenter - totalWidth / 2;
         const dimEmpty = row.totalVolume <= 0;
         let bidColor = COLORS.bid;
@@ -614,10 +740,47 @@ export class FootprintChart {
       ctx.fillStyle = COLORS.dim;
       ctx.fillText(`${formatCT(bar.startTimeMs / 1000, false)}`, slotLeft + 5, plotBottom + 16);
     }
+    const overlayLegend = settings.showMboOverlay !== false && visibleSignalCount > 0 && plotWidth > 300;
+    if (overlayLegend) {
+      const legendY = cssHeight - 11;
+      let lx = 8;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.font = '700 9px ui-monospace, Consolas, monospace';
+      ctx.fillStyle = COLORS.dim;
+      ctx.fillText('MBO', lx, legendY);
+      lx += ctx.measureText('MBO').width + 6;
+      const legendItems = [
+        { code: 'A', color: COLORS.absorb, label: 'absorption' },
+        { code: 'X', color: COLORS.exhaust, label: 'exhaustion' },
+      ];
+      for (const item of legendItems) {
+        const box = 13;
+        ctx.fillStyle = item.color;
+        fillRoundedRect(ctx, lx, legendY - box / 2, box, box, 3);
+        ctx.strokeStyle = 'rgba(18, 10, 30, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.font = '800 9px ui-monospace, Consolas, monospace';
+        ctx.fillStyle = '#140b20';
+        ctx.textAlign = 'center';
+        ctx.fillText(item.code, lx + box / 2, legendY + 0.5);
+        lx += box + 4;
+        ctx.textAlign = 'left';
+        ctx.font = '9px ui-monospace, Consolas, monospace';
+        ctx.fillStyle = COLORS.text;
+        ctx.fillText(item.label, lx, legendY);
+        lx += ctx.measureText(item.label).width + 10;
+      }
+    }
     ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.font = '9px ui-monospace, Consolas, monospace';
     ctx.fillStyle = COLORS.dim;
     const hints = 'Wheel zoom · Shift scroll · Ctrl price zoom · drag pan · dbl-click reset';
-    if (plotWidth > 560) ctx.fillText(hints, plotRight - 6, cssHeight - 13);
+    if (plotWidth > (overlayLegend ? 680 : 560)) {
+      ctx.fillText(hints, plotRight - 6, cssHeight - 11);
+    }
   }
 
   locateEvent(event) {
@@ -657,6 +820,7 @@ export class FootprintChart {
     }
     const stats = info.prepared.stats;
     const row = info.row;
+    const mboText = row && row.mbo ? `\n${describeFootprintMbo(row.mbo)}` : '';
     this.onHover({
       bar: info.bar,
       stats,
@@ -665,7 +829,8 @@ export class FootprintChart {
         ? `#${info.bar.seq} ${info.bar.sessionKind === 'rth' ? 'RTH' : 'ON'} ${info.bar.sessionDate} · ${formatCT(info.bar.startTimeMs / 1000, true)}–${formatCT(info.bar.endTimeMs / 1000, true)} CT\n` +
           `Bar V ${formatVolume(stats.volume)} · Δ ${stats.delta >= 0 ? '+' : ''}${formatVolume(stats.delta)} (${stats.deltaPct.toFixed(1)}%) · POC ${stats.pocPrice !== null ? formatPriceValue(stats.pocPrice, this.precision()) : '—'}\n` +
           `Price ${formatPriceValue(row.priceLow, this.precision())}${row.priceHigh !== row.priceLow ? `–${formatPriceValue(row.priceHigh, this.precision())}` : ''} · Bid ${formatVolume(row.bidVolume)} x Ask ${formatVolume(row.askVolume)}${row.neutralVolume > 0 ? ` · neutral ${formatVolume(row.neutralVolume)}` : ''}\n` +
-          `Row total ${formatVolume(row.totalVolume)} · Δ ${row.askVolume - row.bidVolume >= 0 ? '+' : ''}${formatVolume(row.askVolume - row.bidVolume)}${row.askImbalance ? ' · Ask imbalance' : ''}${row.bidImbalance ? ' · Bid imbalance' : ''}`
+          `Row total ${formatVolume(row.totalVolume)} · Δ ${row.askVolume - row.bidVolume >= 0 ? '+' : ''}${formatVolume(row.askVolume - row.bidVolume)}${row.askImbalance ? ' · Ask imbalance' : ''}${row.bidImbalance ? ' · Bid imbalance' : ''}` +
+          mboText
         : `#${info.bar.seq} ${formatCT(info.bar.startTimeMs / 1000, true)}–${formatCT(info.bar.endTimeMs / 1000, true)} CT · V ${formatVolume(stats.volume)} · Δ ${stats.delta >= 0 ? '+' : ''}${formatVolume(stats.delta)}`,
       source: this.bars.length ? info.bar.source : null,
     });

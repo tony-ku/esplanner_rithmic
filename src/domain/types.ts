@@ -249,6 +249,119 @@ export interface Bar {
   source: BarSource;
 }
 
+export type MboSide = 'buy' | 'sell';
+export type MboBookState = 'disabled' | 'connecting' | 'syncing' | 'synced' | 'stale' | 'unavailable';
+
+export interface MboOrder {
+  orderId: string;
+  side: MboSide;
+  price: number;
+  size: number;
+  /** FIFO priority as a decimal string (uint64-safe, compared as BigInt). */
+  priority: string;
+}
+
+export interface MboSnapshotOrder {
+  orderId: string;
+  size: number;
+  priority: string;
+}
+
+export interface MboSnapshotFrame {
+  sequence?: string;
+  side: MboSide;
+  price: number;
+  orders: MboSnapshotOrder[];
+}
+
+export interface MboOrderEvent {
+  updateType: 'new' | 'change' | 'delete';
+  side: MboSide;
+  price: number;
+  prevPrice?: number;
+  size: number;
+  priority: string;
+  orderId: string;
+}
+
+export interface MboStatus {
+  state: MboBookState;
+  symbol?: string;
+  exchange?: string;
+  sequence?: string;
+  ordersCount: number;
+  lastUpdateMs?: number;
+  detail?: string;
+}
+
+export interface MboLevelActivity {
+  windowMs: number;
+  addedSize: number;
+  addedOrders: number;
+  removedSize: number;
+  removedOrders: number;
+  changedOrders: number;
+  consumedSize: number;
+  pulledSize: number;
+  /** pulledSize / (pulledSize + consumedSize); 0 when no size was removed. */
+  pullRatio: number;
+  refillCount: number;
+  largestOrderSize: number;
+  buyVolume: number;
+  sellVolume: number;
+  lastEventType?: 'add' | 'change' | 'consume' | 'pull' | 'refill';
+  lastEventAtMs?: number;
+}
+
+export interface MboLevel {
+  price: number;
+  size: number;
+  orderCount: number;
+  /** FIFO order preview (capped by the snapshot `orders` limit). */
+  orders: MboOrder[];
+  ordersTruncated?: boolean;
+  /** Largest resting orders at this level, sorted by size descending. */
+  largestOrders?: MboOrder[];
+  activity?: MboLevelActivity;
+}
+
+export interface MboActivityCell {
+  price: number;
+  bidAddedSize: number;
+  bidRemovedSize: number;
+  bidConsumedSize: number;
+  bidPulledSize: number;
+  bidRefillCount: number;
+  askAddedSize: number;
+  askRemovedSize: number;
+  askConsumedSize: number;
+  askPulledSize: number;
+  askRefillCount: number;
+  buyVolume: number;
+  sellVolume: number;
+  unknownVolume: number;
+  trades: number;
+  lastAtMs: number;
+}
+
+export interface MboActivityBucket {
+  /** Bucket open time, UTC epoch seconds (1-second resolution for footprint bar alignment). */
+  time: number;
+  levels: MboActivityCell[];
+}
+
+export interface MboSnapshot {
+  symbol: string;
+  exchange: string;
+  state: MboBookState;
+  sequence?: string;
+  lastUpdateMs?: number;
+  ordersCount: number;
+  bids: MboLevel[];
+  asks: MboLevel[];
+  detail?: string;
+}
+
 export type ProviderState =
   | 'idle'
   | 'connecting'
@@ -303,6 +416,8 @@ export interface PublicState {
   /** All loaded session profiles (older, previous, and active) for per-session chart overlays. */
   sessionProfiles?: ValueAreaSessionProfile[];
   status: ProviderStatus;
+  /** MBO/DBO book status summary (the full order book is served via /api/mbo and WS mbo messages). */
+  mbo?: MboStatus;
   barPeriod: number;
   serverTime: number;
   seq: number;

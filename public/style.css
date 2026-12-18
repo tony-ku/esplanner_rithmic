@@ -272,6 +272,204 @@ header h1 #exchange {
 .setting-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--violet); }
 .settings-note { font-size: 10px; color: var(--text-muted); line-height: 1.4; }
 .settings-footer { margin-top: 10px; border-top: 1px solid var(--border-dark); padding-top: 8px; }
+.toolbar-button[aria-expanded="true"] { border-color: var(--amber); color: var(--amber-bright); }
+
+/* ---------- MBO ladder ---------- */
+.mbo-panel {
+  position: fixed;
+  top: 92px;
+  right: 12px;
+  z-index: 31;
+  width: min(440px, calc(100vw - 24px));
+  max-height: calc(100vh - 110px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: rgba(26, 15, 42, 0.98);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+  padding: 12px 14px;
+}
+.mbo-status {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: pre-line;
+}
+.mbo-status.mbo-synced { color: var(--green); }
+.mbo-status.mbo-syncing,
+.mbo-status.mbo-connecting { color: var(--amber); }
+.mbo-status.mbo-unavailable,
+.mbo-status.mbo-stale { color: var(--pink-light); }
+.mbo-legend,
+.mbo-note {
+  font-family: var(--mono);
+  line-height: 1.4;
+}
+.mbo-legend {
+  font-size: 10px;
+  color: var(--text-soft);
+}
+.mbo-note {
+  font-size: 9px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border-dark);
+  padding-top: 6px;
+}
+.mbo-ladder {
+  overflow-y: auto;
+  overflow-x: hidden;
+  font-family: var(--mono);
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 2px;
+}
+.mbo-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 64px 46px 48px minmax(0, 1fr);
+  grid-template-areas:
+    "price total count markers"
+    "queue queue queue queue";
+  column-gap: 6px;
+  row-gap: 3px;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(74, 35, 82, 0.55);
+  border-left: 2px solid transparent;
+  overflow: hidden;
+  background-image: linear-gradient(
+    to right,
+    var(--mbo-depth-color, transparent) 0 var(--mbo-depth, 0%),
+    transparent var(--mbo-depth, 0%)
+  );
+}
+.mbo-row > * { position: relative; z-index: 1; }
+.mbo-row.mbo-ask { background-color: rgba(255, 107, 138, 0.07); }
+.mbo-row.mbo-bid { background-color: rgba(126, 231, 135, 0.07); }
+.mbo-row.mbo-has-absorption { border-left-color: #5fe1e8; }
+.mbo-row.mbo-flash-consume { box-shadow: inset 0 0 0 1px rgba(95, 225, 232, 0.62); }
+.mbo-row.mbo-flash-pull { box-shadow: inset 0 0 0 1px rgba(192, 132, 252, 0.68); }
+.mbo-row.mbo-flash-refill { box-shadow: inset 0 0 0 1px rgba(255, 212, 0, 0.55); }
+.mbo-row.mbo-flash-add { box-shadow: inset 0 0 0 1px rgba(126, 231, 135, 0.5); }
+.mbo-row.mbo-flash-change { box-shadow: inset 0 0 0 1px rgba(157, 123, 255, 0.5); }
+.mbo-row.mbo-spread {
+  display: block;
+  text-align: center;
+  color: var(--text-soft);
+  background-color: rgba(18, 10, 30, 0.55);
+  border: 1px solid var(--border-dark);
+  padding: 4px 6px;
+  font-size: 10px;
+  background-image: none;
+}
+.mbo-price {
+  grid-area: price;
+  color: var(--text-bright);
+  font-size: 11px;
+  font-weight: 700;
+}
+.mbo-total {
+  grid-area: total;
+  text-align: right;
+  color: #e8dff5;
+  font-size: 11px;
+  font-weight: 700;
+}
+.mbo-count {
+  grid-area: count;
+  text-align: right;
+  color: var(--text-muted);
+  font-size: 9px;
+  white-space: nowrap;
+}
+.mbo-markers {
+  grid-area: markers;
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 3px;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+}
+.mbo-tag {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  font-size: 9px;
+  line-height: 14px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.mbo-tag-absorb { background: rgba(95, 225, 232, 0.18); color: #8fecf1; border-color: rgba(95, 225, 232, 0.6); }
+.mbo-tag-refill { background: rgba(255, 212, 0, 0.16); color: #ffe27a; border-color: rgba(255, 212, 0, 0.45); }
+.mbo-tag-consume { background: rgba(95, 225, 232, 0.12); color: #9de7ea; border-color: rgba(95, 225, 232, 0.35); }
+.mbo-tag-pull { background: rgba(192, 132, 252, 0.18); color: #d8b4fe; border-color: rgba(192, 132, 252, 0.55); }
+.mbo-tag-add { background: rgba(126, 231, 135, 0.12); color: #a8f0ae; border-color: rgba(126, 231, 135, 0.35); }
+.mbo-tag-change { background: rgba(157, 123, 255, 0.14); color: #c9b8ff; border-color: rgba(157, 123, 255, 0.4); }
+.mbo-tag-wall { background: rgba(255, 159, 67, 0.15); color: #ffc58a; border-color: rgba(255, 159, 67, 0.55); }
+.mbo-tag-more { background: transparent; color: var(--text-muted); border-color: transparent; padding: 0 2px; }
+.mbo-orders {
+  grid-area: queue;
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  align-items: center;
+  min-width: 0;
+  min-height: 16px;
+  overflow: hidden;
+}
+.mbo-queue-label {
+  flex: 0 0 auto;
+  font-size: 8px;
+  line-height: 16px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+.mbo-order {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 20px;
+  min-width: 20px;
+  max-width: 170px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(18, 10, 30, 0.35);
+  font-size: 10px;
+  line-height: 16px;
+  color: #120a1e;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.mbo-order.mbo-order-bid { background: rgba(126, 231, 135, 0.88); }
+.mbo-order.mbo-order-ask { background: rgba(255, 107, 138, 0.88); }
+.mbo-order-largest { outline: 1px solid rgba(255, 255, 255, 0.82); }
+.mbo-order-wall {
+  outline: 2px solid #ffd400;
+  box-shadow: 0 0 6px rgba(255, 212, 0, 0.55);
+}
+.mbo-order-more {
+  flex: 0 0 auto;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--text-soft);
+  padding: 0 4px;
+  white-space: nowrap;
+}
+.mbo-empty { color: var(--text-muted); padding: 8px 2px; font-size: 11px; }
+@media (max-width: 700px) {
+  .mbo-panel { top: 86px; right: 8px; }
+}
 
 /* ---------- Chart pane ---------- */
 #chart-pane {

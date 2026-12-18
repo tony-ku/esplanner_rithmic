@@ -1,10 +1,15 @@
 import { BarEngine } from './barEngine.js';
+import { MboBookEngine, type MboViewOptions } from './mboBook.js';
 import { VolumeProfileEngine, type SessionWindow } from './valueArea.js';
 import type {
   Bar,
   BookSnapshot,
   FootprintMinute,
   Instrument,
+  MboOrderEvent,
+  MboSnapshot,
+  MboSnapshotFrame,
+  MboStatus,
   MarketSnapshot,
   PreviousValueAreaSnapshot,
   ProviderKind,
@@ -24,6 +29,7 @@ export interface MarketStateOptions {
   maxBars?: number;
   topBookLevels?: number;
   valueAreaPercent?: number;
+  mboEnabled?: boolean;
   now?: () => number;
 }
 
@@ -48,12 +54,18 @@ export class MarketState {
   private profileEngine?: VolumeProfileEngine;
   private profileInstrumentKey?: string;
   private statusValue: ProviderStatus;
+  private readonly mboEngine = new MboBookEngine();
+  private mboStatusValue: MboStatus;
 
   constructor(options: MarketStateOptions) {
     this.barEngine = new BarEngine(options.periodSec, options.maxBars ?? 20000);
     this.topBookLevels = options.topBookLevels ?? 10;
     this.valueAreaPercent = options.valueAreaPercent ?? 0.7;
     this.now = options.now ?? (() => Date.now());
+    this.mboStatusValue = {
+      state: options.mboEnabled ? 'connecting' : 'disabled',
+      ordersCount: 0,
+    };
     this.statusValue = {
       provider: options.provider,
       state: 'idle',
@@ -83,6 +95,7 @@ export class MarketState {
 
   setInstrument(instrument: Instrument): void {
     this.instrumentValue = instrument;
+    this.mboEngine.setMarket(instrument.symbol, instrument.exchange);
     const instrumentKey = `${instrument.symbol}/${instrument.exchange}/${instrument.tickSize}`;
     if (!this.profileEngine || this.profileInstrumentKey !== instrumentKey) {
       this.profileInstrumentKey = instrumentKey;
@@ -205,10 +218,89 @@ export class MarketState {
     this.statusValue = next;
   }
 
+  setMboStatus(status: MboStatus): void {
+    this.mboStatusValue = {
+      ...status,
+      ordersCount: this.mboEngine.getOrdersCount(),
+      sequence: status.sequence ?? this.mboEngine.getSequence(),
+    };
+  }
+
+  getMboStatus(): MboStatus {
+    return {
+      ...this.mboStatusValue,
+      ordersCount: this.mboEngine.getOrdersCount(),
+      sequence: this.mboStatusValue.sequence ?? this.mboEngine.getSequence(),
+    };
+  }
+
+  loadMboSnapshot(input: {
+    symbol: string;
+    exchange: string;
+    frames: MboSnapshotFrame[];
+    sequence?: string;
+    updates: MboOrderEvent[];
+    timeMs: number;
+  }): void {
+    this.mboEngine.loadSnapshot(
+      input.frames,
+      input.sequence,
+      input.updates,
+      input.timeMs,
+      input.symbol,
+      input.exchange,
+    );
+    this.mboStatusValue = {
+      state: 'synced',
+      symbol: input.symbol || this.instrumentValue?.symbol,
+      exchange: input.exchange || this.instrumentValue?.exchange,
+      ...(input.sequence ? { sequence: input.sequence } : {}),
+      ordersCount: this.mboEngine.getOrdersCount(),
+      lastUpdateMs: input.timeMs,
+    };
+  }
+
+  applyMboUpdates(updates: MboOrderEvent[], sequence: string | undefined, timeMs: number): number {
+    const changed = this.mboEngine.applyUpdates(updates, sequence, timeMs);
+    if (this.mboStatusValue.state === 'synced') {
+      this.mboStatusValue = {
+        ...this.mboStatusValue,
+        ...(sequence ? { sequence } : {}),
+        ordersCount: this.mboEngine.getOrdersCount(),
+        lastUpdateMs: timeMs,
+      };
+    }
+    return changed;
+  }
+
+  getMboSnapshot(options: MboViewOptions = {}): MboSnapshot {
+    const status = this.getMboStatus();
+    const view: MboViewOptions = {
+      ...options,
+      ...(options.tickSize === undefined && this.instrumentValue ? { tickSize: this.instrumentValue.tickSize } : {}),
+      nowMs: this.now(),
+    };
+    return this.mboEngine.getSnapshot(view, status.state, status.detail);
+  }
+
+  takeMboActivityBuckets() {
+    return this.mboEngine.takeDirtyActivityBuckets();
+  }
+
+  getMboActivityBuckets(fromSec = 0, toSec = Number.POSITIVE_INFINITY) {
+    return this.mboEngine.getActivityBuckets(fromSec, toSec);
+  }
+
   applyTrade(trade: Trade): Bar | null {
     this.lastTradeValue = trade;
     this.statusValue = { ...this.statusValue, lastTradeAt: Date.now() };
     if (trade.isSnapshot) return null;
+    this.mboEngine.recordTrade({
+      timeMs: trade.eventTimeMs,
+      price: trade.price,
+      size: trade.size,
+      aggressor: trade.aggressor,
+    });
     const result = this.barEngine.applyTrade({
       price: trade.price,
       size: trade.size,
@@ -262,6 +354,7 @@ export class MarketState {
     const previousValueArea = this.profileEngine?.getPreviousValueArea();
     if (previousValueArea) state.previousValueArea = previousValueArea;
     if (this.profileEngine) state.sessionProfiles = this.profileEngine.getSessionProfiles();
+    state.mbo = this.getMboStatus();
     return state;
   }
 

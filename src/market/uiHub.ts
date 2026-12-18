@@ -5,6 +5,7 @@ import type {
   Bar,
   FootprintClassificationSource,
   FootprintMinute,
+  MboActivityBucket,
   RotationFootprintBar,
 } from '../domain/types.js';
 import { MarketState } from '../domain/marketState.js';
@@ -24,23 +25,32 @@ export interface UiHubOptions {
   logger: Logger;
 }
 
+interface MboSubscription {
+  levels: number;
+  depthTicks?: number;
+  orders: number;
+}
+
 interface ClientState {
   ws: WebSocket;
   needsSnapshot: boolean;
   footprint?: FootprintSubscription;
   tpo?: boolean;
+  mbo?: MboSubscription;
 }
 
 export class UiHub {
   private readonly clients = new Map<WebSocket, ClientState>();
   private readonly pendingBars = new Map<number, Bar>();
   private readonly pendingMinutes = new Map<number, FootprintMinute>();
+  private readonly pendingMboActivity = new Map<number, MboActivityBucket>();
   private readonly pendingFootprintBars = new Map<
     string,
     { rotationTicks: number; source: FootprintClassificationSource; bars: Map<number, RotationFootprintBar> }
   >();
   private minutesResetPending = false;
   private footprintResetPending = false;
+  private mboDirty = false;
   private dirtyState = true;
   private seq = 0;
   private readonly flushTimer: NodeJS.Timeout;
@@ -110,6 +120,9 @@ export class UiHub {
         type?: string;
         rotationTicks?: number;
         source?: string;
+        levels?: number;
+        depthTicks?: number;
+        orders?: number;
       };
       if (message.type === 'ping') {
         this.sendJson(ws, { type: 'pong', serverTime: Date.now() });
@@ -126,6 +139,22 @@ export class UiHub {
       }
       if (message.type === 'tpo-subscribe') {
         client.tpo = true;
+        return;
+      }
+      if (message.type === 'mbo-subscribe') {
+        const levelsRaw = Math.floor(Number(message.levels ?? 20));
+        const levels = Number.isFinite(levelsRaw) ? Math.max(1, Math.min(200, levelsRaw)) : 20;
+        const depthRaw = Number(message.depthTicks);
+        const depthTicks = Number.isFinite(depthRaw) && depthRaw > 0 ? Math.max(1, Math.min(10000, depthRaw)) : undefined;
+        const ordersRaw = Math.floor(Number(message.orders ?? 12));
+        const orders = Number.isFinite(ordersRaw) ? Math.max(1, Math.min(500, ordersRaw)) : 12;
+        client.mbo = { levels, orders, ...(depthTicks !== undefined ? { depthTicks } : {}) };
+        this.sendMboSnapshot(client);
+        return;
+      }
+      if (message.type === 'mbo-unsubscribe') {
+        delete client.mbo;
+        return;
       }
     } catch {
       // Ignore malformed client messages.
@@ -160,18 +189,37 @@ export class UiHub {
       this.footprintResetPending = true;
       return;
     }
+    if (event.type === 'mbo') {
+      this.mboDirty = true;
+      return;
+    }
+    if (event.type === 'mboActivity') {
+      for (const bucket of event.buckets) this.pendingMboActivity.set(bucket.time, bucket);
+      return;
+    }
     if (event.type === 'state' || event.type === 'status' || event.type === 'instrument' || event.type === 'ready') {
       this.dirtyState = true;
     }
+  }
+
+  private sendMboSnapshot(client: ClientState): void {
+    if (!client.mbo) return;
+    this.sendJson(client.ws, {
+      type: 'mbo-snapshot',
+      mbo: this.state.getMboSnapshot(client.mbo),
+      seq: ++this.seq,
+    });
   }
 
   private flush(): void {
     if (this.clients.size === 0) {
       this.pendingBars.clear();
       this.pendingMinutes.clear();
+      this.pendingMboActivity.clear();
       this.pendingFootprintBars.clear();
       this.minutesResetPending = false;
       this.footprintResetPending = false;
+      this.mboDirty = false;
       this.dirtyState = false;
       return;
     }
@@ -180,6 +228,8 @@ export class UiHub {
     this.pendingBars.clear();
     const minutes = [...this.pendingMinutes.values()].sort((a, b) => a.time - b.time);
     this.pendingMinutes.clear();
+    const activityBuckets = [...this.pendingMboActivity.values()].sort((a, b) => a.time - b.time);
+    this.pendingMboActivity.clear();
     const footprintBars = [...this.pendingFootprintBars.values()].map((entry) => ({
       rotationTicks: entry.rotationTicks,
       source: entry.source,
@@ -190,6 +240,8 @@ export class UiHub {
     this.minutesResetPending = false;
     const footprintReset = this.footprintResetPending;
     this.footprintResetPending = false;
+    const mboDirty = this.mboDirty;
+    this.mboDirty = false;
     const stateDirty = this.dirtyState;
     this.dirtyState = false;
 
@@ -200,6 +252,7 @@ export class UiHub {
       if (client.needsSnapshot) {
         if (ws.bufferedAmount <= this.lowWaterBytes) {
           this.sendSnapshot(client);
+          if (client.mbo) this.sendMboSnapshot(client);
           client.needsSnapshot = false;
         }
         continue;
@@ -229,8 +282,19 @@ export class UiHub {
         }
       }
 
+      if (client.mbo && mboDirty) {
+        this.sendJson(ws, {
+          type: 'mbo',
+          mbo: this.state.getMboSnapshot(client.mbo),
+          seq: ++this.seq,
+        });
+      }
+
       if (client.footprint) {
         if (footprintReset) this.sendJson(ws, { type: 'footprint-reset' });
+        if (activityBuckets.length > 0) {
+          this.sendJson(ws, { type: 'mbo-activity', buckets: activityBuckets, seq: ++this.seq });
+        }
         for (const entry of footprintBars) {
           if (
             entry.rotationTicks !== client.footprint.rotationTicks ||

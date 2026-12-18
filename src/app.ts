@@ -68,6 +68,7 @@ export function createProvider(config: AppConfig, logger: Logger): MarketDataPro
     reconnectBaseMs: rithmic.reconnectBaseMs,
     reconnectMaxMs: rithmic.reconnectMaxMs,
     historyWaitMs: rithmic.historyWaitMs,
+    mboEnabled: config.mboEnabled === true,
   });
 }
 
@@ -80,6 +81,7 @@ export function createApp(options: CreateAppOptions): AppInstance {
     periodSec: config.barPeriodSec,
     maxBars: config.maxBars,
     topBookLevels: config.topBookLevels,
+    mboEnabled: config.mboEnabled === true,
     now: options.now,
   });
   const service = new MarketService(provider, state, {
@@ -108,6 +110,24 @@ export function createApp(options: CreateAppOptions): AppInstance {
       state: status.state,
       status,
       instrument: state.instrument ?? null,
+      mbo: state.getMboStatus(),
+      serverTime: Date.now(),
+    });
+  });
+
+  app.get('/api/mbo', (req, res) => {
+    const levelsRaw = typeof req.query.levels === 'string' ? Number(req.query.levels) : 20;
+    const levels = Number.isFinite(levelsRaw) ? Math.max(1, Math.min(200, Math.floor(levelsRaw))) : 20;
+    const depthRaw = typeof req.query.depthTicks === 'string' ? Number(req.query.depthTicks) : undefined;
+    const depthTicks = depthRaw !== undefined && Number.isFinite(depthRaw) && depthRaw > 0 ? depthRaw : undefined;
+    const ordersRaw = typeof req.query.orders === 'string' ? Number(req.query.orders) : 12;
+    const orders = Number.isFinite(ordersRaw) ? Math.max(1, Math.min(500, Math.floor(ordersRaw))) : 12;
+    res.json({
+      mbo: state.getMboSnapshot({
+        levels,
+        orders,
+        ...(depthTicks !== undefined ? { depthTicks } : {}),
+      }),
       serverTime: Date.now(),
     });
   });
@@ -160,6 +180,18 @@ export function createApp(options: CreateAppOptions): AppInstance {
       });
       res.status(500).json({ error: error instanceof Error ? error.message : 'footprint bars unavailable' });
     }
+  });
+
+  app.get('/api/mbo-activity', (req, res) => {
+    const fromRaw = typeof req.query.fromSec === 'string' ? Number(req.query.fromSec) : 0;
+    const toRaw = typeof req.query.toSec === 'string' ? Number(req.query.toSec) : Number.POSITIVE_INFINITY;
+    const fromSec = Number.isFinite(fromRaw) && fromRaw > 0 ? Math.floor(fromRaw) : 0;
+    const toSec = Number.isFinite(toRaw) && toRaw > 0 ? Math.floor(toRaw) : Number.POSITIVE_INFINITY;
+    res.json({
+      buckets: state.getMboActivityBuckets(fromSec, toSec),
+      mbo: state.getMboStatus(),
+      serverTime: Date.now(),
+    });
   });
 
   app.get('/api/config', (_req, res) => {

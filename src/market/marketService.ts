@@ -1,4 +1,4 @@
-import type { Logger } from '../logging.js';
+﻿import type { Logger } from '../logging.js';
 import {
   getMarketSessionContext,
   listProfileSessionsBetween,
@@ -10,6 +10,7 @@ import type {
   FootprintClassificationSource,
   FootprintMinute,
   Instrument,
+  MboActivityBucket,
   ProviderStatus,
   RotationFootprintBar,
   Trade,
@@ -36,6 +37,8 @@ export type ServiceEvent =
   | { type: 'error'; message: string }
   | { type: 'minute'; minute: FootprintMinute }
   | { type: 'minutesReset' }
+  | { type: 'mbo' }
+  | { type: 'mboActivity'; buckets: MboActivityBucket[] }
   | {
       type: 'footprintBars';
       rotationTicks: number;
@@ -272,6 +275,14 @@ export class MarketService {
       }
       return;
     }
+    if (event.type === 'mboStatus' || event.type === 'mboSnapshot' || event.type === 'mboUpdate') {
+      if (this.initializing && this.buffer) {
+        this.buffer.push(event);
+        return;
+      }
+      this.applyLiveEvent(event);
+      return;
+    }
     if (this.initializing && this.buffer) {
       this.buffer.push(event);
       return;
@@ -289,6 +300,11 @@ export class MarketService {
     if (!trade.isSnapshot && this.shouldApplyBufferedProfileTrade(trade, seed)) {
       const minute = this.state.addProfileTrade(trade);
       if (minute) this.emit({ type: 'minute', minute });
+    }
+    if (!trade.isSnapshot) {
+      const activity = this.state.takeMboActivityBuckets();
+      if (activity.length > 0) this.emit({ type: 'mboActivity', buckets: activity });
+      if (this.state.getMboStatus().state === 'synced') this.emit({ type: 'mbo' });
     }
     this.emit({ type: 'state' });
     if (bar) this.emit({ type: 'bar', bar });
@@ -318,6 +334,9 @@ export class MarketService {
           if (minute) this.emit({ type: 'minute', minute });
         }
         this.rotationFootprint.applyTrade(trade);
+        const activity = this.state.takeMboActivityBuckets();
+        if (activity.length > 0) this.emit({ type: 'mboActivity', buckets: activity });
+        if (this.state.getMboStatus().state === 'synced') this.emit({ type: 'mbo' });
       }
       this.emit({ type: 'state' });
       if (bar) this.emit({ type: 'bar', bar });
@@ -339,6 +358,34 @@ export class MarketService {
         this.emit({ type: 'bar', bar });
         this.emit({ type: 'state' });
       }
+      return;
+    }
+    if (event.type === 'mboStatus') {
+      this.state.setMboStatus(event.status);
+      this.emit({ type: 'state' });
+      this.emit({ type: 'mbo' });
+      return;
+    }
+    if (event.type === 'mboSnapshot') {
+      this.state.loadMboSnapshot({
+        symbol: event.symbol,
+        exchange: event.exchange,
+        frames: event.frames,
+        sequence: event.sequence,
+        updates: event.updates,
+        timeMs: event.timeMs,
+      });
+      const activity = this.state.takeMboActivityBuckets();
+      if (activity.length > 0) this.emit({ type: 'mboActivity', buckets: activity });
+      this.emit({ type: 'state' });
+      this.emit({ type: 'mbo' });
+      return;
+    }
+    if (event.type === 'mboUpdate') {
+      const changed = this.state.applyMboUpdates(event.updates, event.sequence, event.timeMs);
+      const activity = this.state.takeMboActivityBuckets();
+      if (activity.length > 0) this.emit({ type: 'mboActivity', buckets: activity });
+      if (changed > 0) this.emit({ type: 'mbo' });
     }
   }
 
@@ -683,3 +730,4 @@ export class MarketService {
     }
   }
 }
+

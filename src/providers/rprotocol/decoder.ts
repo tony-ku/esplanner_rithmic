@@ -7,6 +7,8 @@ import type {
   Bar,
   FootprintPriceCell,
   Instrument,
+  MboOrderEvent,
+  MboSide,
   QuoteSide,
   ValueAreaLevel,
 } from '../../domain/types.js';
@@ -535,6 +537,193 @@ export function decodeVolumeAtPrice(raw: ProtoObject): {
   }
   const timeMs = rithmicTimeToMs(raw.ssboe, raw.usecs);
   return timeMs !== undefined ? { levels, timeMs } : { levels };
+}
+
+function decimalString(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || !Number.isInteger(value)) {
+      throw new Error(`${field} is not an integer: ${String(value)}`);
+    }
+    return BigInt(value).toString();
+  }
+  const text = String(value).trim();
+  if (!/^-?\d+$/.test(text)) throw new Error(`${field} is not an integer: ${text}`);
+  return BigInt(text).toString();
+}
+
+function mboSide(value: unknown): MboSide {
+  if (value === 1) return 'buy';
+  if (value === 2) return 'sell';
+  throw new Error(`Invalid depth-by-order side: ${String(value)}`);
+}
+
+export interface DecodedMboSnapshotFrame {
+  symbol: string;
+  exchange: string;
+  sequence?: string;
+  side: MboSide | null;
+  price?: number;
+  orders: Array<{ orderId: string; size: number; priority: string }>;
+  isTerminal: boolean;
+}
+
+export function isDepthByOrderTerminalFrame(raw: ProtoObject): boolean {
+  const handlerCodes = Array.isArray(raw.rq_handler_rp_code) ? raw.rq_handler_rp_code : [];
+  const rpCodes = Array.isArray(raw.rp_code) ? raw.rp_code : [];
+  const hasOrderData =
+    raw.depth_price !== undefined ||
+    raw.depth_side !== undefined ||
+    (Array.isArray(raw.exchange_order_id) && raw.exchange_order_id.length > 0) ||
+    (Array.isArray(raw.depth_size_64) && raw.depth_size_64.length > 0) ||
+    (Array.isArray(raw.depth_size) && raw.depth_size.length > 0);
+  return handlerCodes.length === 0 && rpCodes.length > 0 && !hasOrderData;
+}
+
+export function decodeDepthByOrderSnapshot(raw: ProtoObject): DecodedMboSnapshotFrame {
+  const handlerCodes = Array.isArray(raw.rq_handler_rp_code) ? raw.rq_handler_rp_code : [];
+  const rpCodes = Array.isArray(raw.rp_code) ? raw.rp_code : [];
+  const terminal = isDepthByOrderTerminalFrame(raw);
+  const symbol = typeof raw.symbol === 'string' ? raw.symbol : '';
+  const exchange = typeof raw.exchange === 'string' ? raw.exchange : '';
+  const sequence = decimalString(raw.sequence_number, 'sequence_number');
+  if (terminal) {
+    return { symbol, exchange, sequence, side: null, orders: [], isTerminal: true };
+  }
+  const depthSideRaw = optionalFiniteNumber(raw.depth_side, 'depth_side');
+  const side = depthSideRaw === undefined ? null : mboSide(depthSideRaw);
+  const price = optionalFiniteNumber(raw.depth_price, 'depth_price');
+  const ids = repeatedArray(raw.exchange_order_id);
+  const sizes = pick64(raw.depth_size_64, raw.depth_size);
+  const priorities = repeatedArray(raw.depth_order_priority);
+  if (ids.length > 0 || sizes.length > 0) {
+    if (ids.length === 0) throw new Error('Depth-by-order snapshot has sizes without exchange_order_id');
+    if (sizes.length !== ids.length) {
+      throw new Error(
+        `Depth-by-order snapshot size array length ${sizes.length} does not match order id array length ${ids.length}`,
+      );
+    }
+    if (priorities.length > 0 && priorities.length !== ids.length) {
+      throw new Error(
+        `Depth-by-order snapshot priority array length ${priorities.length} does not match order id array length ${ids.length}`,
+      );
+    }
+  }
+  const orders: Array<{ orderId: string; size: number; priority: string }> = [];
+  for (let index = 0; index < ids.length; index += 1) {
+    const orderId = String(ids[index] ?? '').trim();
+    const size = optionalSafeInt(sizes[index], `depth_size_64[${index}]`) ?? 0;
+    if (!orderId || size <= 0) continue;
+    const priority = decimalString(priorities[index] ?? '0', `depth_order_priority[${index}]`) ?? '0';
+    orders.push({ orderId, size, priority });
+  }
+  void handlerCodes;
+  void rpCodes;
+  return {
+    symbol,
+    exchange,
+    sequence,
+    side,
+    price,
+    orders,
+    isTerminal: false,
+  };
+}
+
+export interface DecodedMboUpdateBatch {
+  symbol: string;
+  exchange: string;
+  sequence?: string;
+  timeMs?: number;
+  updates: MboOrderEvent[];
+}
+
+export function decodeDepthByOrder(raw: ProtoObject): DecodedMboUpdateBatch {
+  const symbol = typeof raw.symbol === 'string' ? raw.symbol : '';
+  const exchange = typeof raw.exchange === 'string' ? raw.exchange : '';
+  const updateTypes = repeatedArray(raw.update_type);
+  const transactionTypes = repeatedArray(raw.transaction_type);
+  const prices = repeatedArray(raw.depth_price);
+  const prevPrices = repeatedArray(raw.prev_depth_price);
+  const prevFlags = repeatedArray(raw.prev_depth_price_flag);
+  const sizes = pick64(raw.depth_size_64, raw.depth_size);
+  const priorities = repeatedArray(raw.depth_order_priority);
+  const ids = repeatedArray(raw.exchange_order_id);
+  const count = Math.max(
+    updateTypes.length,
+    transactionTypes.length,
+    prices.length,
+    sizes.length,
+    ids.length,
+  );
+  if (count === 0) {
+    return {
+      symbol,
+      exchange,
+      sequence: decimalString(raw.sequence_number, 'sequence_number'),
+      timeMs:
+        rithmicTimeToMs(raw.ssboe, raw.usecs) ??
+        rithmicTimeToMs(raw.source_ssboe, raw.source_usecs, raw.source_nsecs),
+      updates: [],
+    };
+  }
+  const requireArray = (values: unknown[], name: string): void => {
+    if (values.length !== count) {
+      throw new Error(`Depth-by-order ${name} array length ${values.length} does not match event count ${count}`);
+    }
+  };
+  requireArray(updateTypes, 'update_type');
+  requireArray(transactionTypes, 'transaction_type');
+  requireArray(prices, 'depth_price');
+  requireArray(sizes, 'depth_size_64');
+  requireArray(ids, 'exchange_order_id');
+  if (priorities.length > 0) requireArray(priorities, 'depth_order_priority');
+  if (prevPrices.length > 0) requireArray(prevPrices, 'prev_depth_price');
+  if (prevFlags.length > 0) requireArray(prevFlags, 'prev_depth_price_flag');
+
+  const updates: MboOrderEvent[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const updateTypeRaw = updateTypes[index];
+    const updateType =
+      updateTypeRaw === 1 ? 'new' : updateTypeRaw === 2 ? 'change' : updateTypeRaw === 3 ? 'delete' : null;
+    if (!updateType) throw new Error(`Invalid depth-by-order update_type: ${String(updateTypeRaw)}`);
+    const side = mboSide(transactionTypes[index]);
+    const price = optionalFiniteNumber(prices[index], `depth_price[${index}]`);
+    if (price === undefined || price <= 0) {
+      throw new Error(`Invalid depth-by-order price at index ${index}: ${String(prices[index])}`);
+    }
+    const orderId = String(ids[index] ?? '').trim();
+    if (!orderId) throw new Error(`Missing depth-by-order exchange_order_id at index ${index}`);
+    const size = optionalSafeInt(sizes[index], `depth_size_64[${index}]`) ?? 0;
+    if (size < 0) throw new Error(`Negative depth-by-order size at index ${index}`);
+    const priority =
+      decimalString(priorities.length > 0 ? priorities[index] : '0', `depth_order_priority[${index}]`) ?? '0';
+    let prevPrice: number | undefined;
+    const prevFlag = prevFlags.length > 0 ? Boolean(prevFlags[index]) : false;
+    if (prevFlag && prevPrices.length > 0) {
+      const parsedPrev = optionalFiniteNumber(prevPrices[index], `prev_depth_price[${index}]`);
+      if (parsedPrev !== undefined && parsedPrev > 0) prevPrice = parsedPrev;
+    }
+    updates.push({
+      updateType,
+      side,
+      price,
+      ...(prevPrice !== undefined ? { prevPrice } : {}),
+      size,
+      priority,
+      orderId,
+    });
+  }
+  return {
+    symbol,
+    exchange,
+    sequence: decimalString(raw.sequence_number, 'sequence_number'),
+    timeMs:
+      rithmicTimeToMs(raw.ssboe, raw.usecs) ??
+      rithmicTimeToMs(raw.source_ssboe, raw.source_usecs, raw.source_nsecs),
+    updates,
+  };
 }
 
 export function decodeFrontMonthContract(

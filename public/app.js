@@ -16,6 +16,11 @@ import { loadSettings, normalizeSettings, saveSettings, DEFAULT_SETTINGS } from 
 import { FootprintChart } from './footprint-chart.js';
 import { TpoChart } from './tpo-chart.js';
 import { buildTpoProfiles } from './tpo-core.js';
+import {
+  buildMboActivityIndex,
+  describeMboLevelActivity,
+  mergeMboActivityBuckets,
+} from './mbo-core.js';
 
 const MODE_STORAGE_KEY = 'rithmic-chart-mode-v1';
 
@@ -31,6 +36,11 @@ const els = {
   settingsBody: document.getElementById('settings-body'),
   settingsClose: document.getElementById('settings-close'),
   settingsReset: document.getElementById('settings-reset'),
+  mboToggle: document.getElementById('mbo-toggle'),
+  mboPanel: document.getElementById('mbo-panel'),
+  mboClose: document.getElementById('mbo-close'),
+  mboStatus: document.getElementById('mbo-status'),
+  mboLadder: document.getElementById('mbo-ladder'),
   chartPane: document.getElementById('chart-pane'),
   symbol: document.getElementById('symbol'),
   exchange: document.getElementById('exchange'),
@@ -101,6 +111,10 @@ const state = {
     error: null,
     requestId: 0,
     configKey: null,
+    mboBuckets: new Map(),
+    mboIndex: null,
+    mboActivityTimer: 0,
+    mboActivityRequestId: 0,
   },
   tpo: {
     minutesByTime: new Map(),
@@ -108,6 +122,12 @@ const state = {
     loading: false,
     error: null,
     requestId: 0,
+    renderTimer: 0,
+  },
+  mbo: {
+    open: false,
+    snapshot: null,
+    subscribed: false,
     renderTimer: 0,
   },
 };
@@ -246,7 +266,7 @@ function applyBarPeriodNote() {
     els.chartNote.textContent = `${label} · CT`;
   } else if (state.mode === 'footprint') {
     const fp = state.settings.footprint;
-    els.chartNote.textContent = `Rotation ${fp.rotationTicks}t · ${fp.source === 'rithmic' ? 'Rithmic bid/ask' : 'Tick rule'}`;
+    els.chartNote.textContent = `Rotation ${fp.rotationTicks}t · ${fp.source === 'rithmic' ? 'Rithmic bid/ask' : 'Tick rule'}${fp.showMboOverlay !== false ? ' · MBO A/X' : ''}`;
   } else {
     const tpo = state.settings.tpo;
     els.chartNote.textContent = `TPO · ${tpo.bracketMinutes}m · ${tpo.letterTicks}t/row`;
@@ -433,6 +453,10 @@ function updateModeStatus() {
       }
       parts.push(`${formatVolume(status.tickCount)} ticks`);
       if (Number.isFinite(Number(status.loadMs))) parts.push(`loaded ${(Number(status.loadMs) / 1000).toFixed(1)}s`);
+      const mboState = state.mbo.status?.state ?? state.mbo.snapshot?.state;
+      if (state.settings.footprint.showMboOverlay !== false && mboState) {
+        parts.push(`MBO ${mboState}`);
+      }
       els.modeStatus.textContent = parts.join(' · ');
       els.modeStatus.title = status.detail || '';
     } else {
@@ -1033,6 +1057,55 @@ function footprintConfigKey() {
   return `${fp.source}:${fp.rotationTicks}:${fp.historySessions}`;
 }
 
+function scheduleFootprintMboRepaint() {
+  if (state.footprint.mboActivityTimer) return;
+  state.footprint.mboActivityTimer = window.setTimeout(() => {
+    state.footprint.mboActivityTimer = 0;
+    state.footprint.mboIndex = buildMboActivityIndex(state.footprint.mboBuckets);
+    if (state.mode === 'footprint' && footprintRenderer) {
+      footprintRenderer.setMboActivity(state.footprint.mboIndex);
+    }
+    updateModeStatus();
+  }, 180);
+}
+
+async function loadFootprintMboActivity(bars) {
+  if (!Array.isArray(bars) || bars.length === 0) return;
+  let minMs = Number.POSITIVE_INFINITY;
+  let maxMs = Number.NEGATIVE_INFINITY;
+  for (const bar of bars) {
+    if (Number.isFinite(Number(bar?.startTimeMs))) minMs = Math.min(minMs, Number(bar.startTimeMs));
+    if (Number.isFinite(Number(bar?.endTimeMs))) maxMs = Math.max(maxMs, Number(bar.endTimeMs));
+  }
+  if (!Number.isFinite(minMs) || !Number.isFinite(maxMs)) return;
+  const fromSec = Math.floor(minMs / 1000);
+  const toSec = Math.ceil(maxMs / 1000);
+  const token = ++state.footprint.mboActivityRequestId;
+  try {
+    const response = await fetch(
+      `/api/mbo-activity?fromSec=${encodeURIComponent(fromSec)}&toSec=${encodeURIComponent(toSec)}`,
+      { cache: 'no-store' },
+    );
+    if (!response.ok) return;
+    const data = await response.json().catch(() => ({}));
+    if (token !== state.footprint.mboActivityRequestId) return;
+    const buckets = Array.isArray(data.buckets) ? data.buckets : [];
+    if (data.mbo) state.mbo.status = data.mbo;
+    if (buckets.length === 0) {
+      updateModeStatus();
+      return;
+    }
+    mergeMboActivityBuckets(state.footprint.mboBuckets, buckets);
+    state.footprint.mboIndex = buildMboActivityIndex(state.footprint.mboBuckets);
+    if (state.mode === 'footprint' && footprintRenderer) {
+      footprintRenderer.setMboActivity(state.footprint.mboIndex);
+    }
+    updateModeStatus();
+  } catch {
+    // MBO overlay is optional; footprint bars remain usable without it.
+  }
+}
+
 async function loadFootprintData() {
   if (!footprintRenderer) return;
   if (!state.instrument) {
@@ -1054,6 +1127,7 @@ async function loadFootprintData() {
       instrument: state.instrument,
       settings: state.settings,
       status: { state: 'loading' },
+      mboIndex: state.footprint.mboIndex,
     });
   }
   updateOverlays();
@@ -1074,9 +1148,11 @@ async function loadFootprintData() {
       instrument: state.instrument,
       settings: state.settings,
       status: state.footprint.status,
+      mboIndex: state.footprint.mboIndex,
     });
     updateOverlays();
     applyBarPeriodNote();
+    void loadFootprintMboActivity(state.footprint.bars);
   } catch (error) {
     if (token !== state.footprint.requestId) return;
     state.footprint.loading = false;
@@ -1087,6 +1163,7 @@ async function loadFootprintData() {
       instrument: state.instrument,
       settings: state.settings,
       status: { state: 'error', detail: state.footprint.error },
+      mboIndex: state.footprint.mboIndex,
     });
     updateOverlays();
   }
@@ -1224,6 +1301,7 @@ function applyStatePayload(payload) {
   state.lastTrade = payload.lastTrade || null;
   state.quote = payload.quote || null;
   state.providerStatus = payload.status || null;
+  if (payload.mbo) state.mbo.status = payload.mbo;
   state.valueArea = payload.valueArea || null;
   state.valueAreaLevels = Array.isArray(payload.valueAreaLevels) ? payload.valueAreaLevels : [];
   state.previousValueArea = payload.previousValueArea || null;
@@ -1261,6 +1339,7 @@ function handleSnapshot(snapshot) {
   state.lastTrade = snapshot.lastTrade || null;
   state.quote = snapshot.quote || null;
   state.providerStatus = snapshot.status || null;
+  if (snapshot.mbo) state.mbo.status = snapshot.mbo;
   state.valueArea = snapshot.valueArea || null;
   state.valueAreaLevels = Array.isArray(snapshot.valueAreaLevels) ? snapshot.valueAreaLevels : [];
   state.previousValueArea = snapshot.previousValueArea || null;
@@ -1270,6 +1349,12 @@ function handleSnapshot(snapshot) {
   if (Number.isFinite(Number(snapshot.barPeriod))) state.barPeriod = Number(snapshot.barPeriod);
   if (Number.isFinite(Number(snapshot.serverTime))) state.serverTime = Number(snapshot.serverTime);
   if (Number.isFinite(Number(snapshot.seq))) state.lastSnapshotSeq = Number(snapshot.seq);
+  if (instrumentChanged) {
+    state.footprint.mboBuckets = new Map();
+    state.footprint.mboIndex = null;
+    if (footprintRenderer) footprintRenderer.setMboActivity(null);
+    state.mbo.snapshot = null;
+  }
   if (state.instrument && instrumentChanged) applyInstrument();
   applyBarPeriodNote();
   resetBars(snapshot.bars || []);
@@ -1319,6 +1404,13 @@ function handleMessage(raw) {
     if (state.mode === 'footprint') loadFootprintData();
     return;
   }
+  if (message.type === 'mbo-activity') {
+    const buckets = Array.isArray(message.buckets) ? message.buckets : [];
+    if (buckets.length === 0) return;
+    mergeMboActivityBuckets(state.footprint.mboBuckets, buckets);
+    if (state.mode === 'footprint') scheduleFootprintMboRepaint();
+    return;
+  }
   if (message.type === 'minutes') {
     if (state.mode !== 'tpo') return;
     for (const minute of Array.isArray(message.minutes) ? message.minutes : []) {
@@ -1331,6 +1423,235 @@ function handleMessage(raw) {
   }
   if (message.type === 'minutes-reset') {
     if (state.mode === 'tpo') loadTpoData();
+    return;
+  }
+  if (message.type === 'mbo-snapshot' || message.type === 'mbo') {
+    if (!message.mbo) return;
+    state.mbo.snapshot = message.mbo;
+    state.mbo.status = message.mbo;
+    renderMboLadder();
+  }
+}
+
+function formatMboStatus(mbo) {
+  if (!mbo) return 'Waiting for MBO data…';
+  const parts = [String(mbo.state || 'unknown').toUpperCase()];
+  if (mbo.symbol) parts.push(`${mbo.symbol}${mbo.exchange ? `/${mbo.exchange}` : ''}`);
+  if (Number.isFinite(Number(mbo.ordersCount))) parts.push(`${formatVolume(mbo.ordersCount)} orders`);
+  if (mbo.sequence !== undefined) parts.push(`seq ${mbo.sequence}`);
+  if (mbo.detail) parts.push(String(mbo.detail));
+  return parts.join(' · ');
+}
+
+const MBO_SUBSCRIBE_OPTIONS = Object.freeze({ levels: 10, depthTicks: 60, orders: 8 });
+const MBO_MAX_COMPACT_CHIPS = 4;
+const MBO_MAX_VISIBLE_MARKERS = 3;
+
+function renderMboLadder() {
+  if (!els.mboPanel || !els.mboLadder || !els.mboStatus) return;
+  const mbo = state.mbo.snapshot ?? state.mbo.status;
+  const statusState = mbo?.state ?? 'connecting';
+  els.mboStatus.className = `mbo-status mbo-${statusState}`;
+  els.mboStatus.textContent = formatMboStatus(mbo);
+  if (els.mboToggle) {
+    els.mboToggle.classList.toggle('mbo-active', state.mbo.open);
+    els.mboToggle.setAttribute('aria-expanded', state.mbo.open ? 'true' : 'false');
+  }
+  const ladder = els.mboLadder;
+  const previousScrollTop = ladder.scrollTop;
+  ladder.replaceChildren();
+  if (!state.mbo.open) return;
+  const hasBids = Array.isArray(mbo?.bids) && mbo.bids.length > 0;
+  const hasAsks = Array.isArray(mbo?.asks) && mbo.asks.length > 0;
+  if (!mbo || (!hasBids && !hasAsks)) {
+    const empty = document.createElement('div');
+    empty.className = 'mbo-empty';
+    empty.textContent =
+      statusState === 'disabled'
+        ? 'MBO/DBO is disabled in server config (MBO_ENABLED).'
+        : statusState === 'unavailable'
+          ? `MBO unavailable${mbo?.detail ? `: ${mbo.detail}` : ''}`
+          : statusState === 'syncing'
+            ? 'Syncing order-by-order snapshot…'
+            : 'Waiting for order-by-order book…';
+    ladder.scrollTop = 0;
+    ladder.append(empty);
+    return;
+  }
+  const bids = hasBids ? mbo.bids : [];
+  const asks = hasAsks ? mbo.asks : [];
+  const bestBid = bids[0]?.price ?? null;
+  const bestAsk = asks[0]?.price ?? null;
+  const precision = precisionFor();
+  const nowMs = Date.now();
+  let maxLevelSize = 1;
+  for (const level of [...bids, ...asks]) {
+    if (Number(level?.size) > maxLevelSize) maxLevelSize = Number(level.size);
+  }
+
+  const appendRow = (side, level) => {
+    const activitySide = side === 'bid' ? 'buy' : 'sell';
+    const summary = describeMboLevelActivity(level, activitySide, { nowMs });
+    const row = document.createElement('div');
+    let rowClass = `mbo-row mbo-${side}`;
+    if (summary.recent && summary.eventType) rowClass += ` mbo-flash-${summary.eventType}`;
+    if (summary.absorption) rowClass += ' mbo-has-absorption';
+    if (summary.wall) rowClass += ' mbo-has-wall';
+    row.className = rowClass;
+    const depthPct = Math.max(0, Math.min(100, ((Number(level.size) || 0) / maxLevelSize) * 100));
+    row.style.setProperty('--mbo-depth', `${depthPct.toFixed(1)}%`);
+    row.style.setProperty(
+      '--mbo-depth-color',
+      side === 'bid' ? 'rgba(126, 231, 135, 0.10)' : 'rgba(255, 107, 138, 0.10)',
+    );
+
+    const priceEl = document.createElement('span');
+    priceEl.className = 'mbo-price';
+    priceEl.textContent = formatPriceValue(level.price, precision);
+
+    const totalEl = document.createElement('span');
+    totalEl.className = 'mbo-total';
+    totalEl.textContent = formatVolume(level.size);
+    totalEl.title = `Total resting size ${formatVolume(level.size)}`;
+    const countEl = document.createElement('span');
+    countEl.className = 'mbo-count';
+    countEl.textContent = `${formatVolume(level.orderCount)} ord`;
+    countEl.title = `${level.orderCount} resting orders`;
+
+    const orders = Array.isArray(level.orders) ? level.orders : [];
+    const largestOrders = Array.isArray(level.largestOrders) ? level.largestOrders : [];
+    const totalOrderCount = Number.isFinite(Number(level.orderCount))
+      ? Number(level.orderCount)
+      : orders.length;
+
+    const tagDefs = [...summary.tags];
+    if (summary.wall) {
+      tagDefs.push({
+        code: 'WALL',
+        kind: 'wall',
+        value: summary.largestSize,
+        title: `Largest order ${summary.wall.orderId} · size ${formatVolume(summary.largestSize)} · priority ${summary.wall.priority}`,
+      });
+    }
+    const markersEl = document.createElement('span');
+    markersEl.className = 'mbo-markers';
+    for (const tag of tagDefs.slice(0, MBO_MAX_VISIBLE_MARKERS)) {
+      const tagEl = document.createElement('span');
+      tagEl.className = `mbo-tag mbo-tag-${tag.kind}`;
+      tagEl.textContent = tag.value !== undefined ? `${tag.code} ${formatVolume(tag.value)}` : tag.code;
+      tagEl.title = tag.title;
+      markersEl.append(tagEl);
+    }
+    if (tagDefs.length > MBO_MAX_VISIBLE_MARKERS) {
+      const moreTags = document.createElement('span');
+      moreTags.className = 'mbo-tag mbo-tag-more';
+      moreTags.textContent = `+${tagDefs.length - MBO_MAX_VISIBLE_MARKERS}`;
+      moreTags.title = tagDefs
+        .slice(MBO_MAX_VISIBLE_MARKERS)
+        .map((tag) => tag.title || tag.code)
+        .join('\n');
+      markersEl.append(moreTags);
+    }
+
+    const ordersEl = document.createElement('span');
+    ordersEl.className = 'mbo-orders mbo-queue';
+    const showAllOrders =
+      !level.ordersTruncated &&
+      totalOrderCount > 0 &&
+      totalOrderCount <= 6 &&
+      orders.length >= totalOrderCount;
+    const hasLargestList = largestOrders.length > 0;
+    const displayOrders = showAllOrders
+      ? orders
+      : (hasLargestList ? largestOrders : orders).slice(0, MBO_MAX_COMPACT_CHIPS);
+    if (!showAllOrders && displayOrders.length > 0) {
+      const label = document.createElement('span');
+      label.className = 'mbo-queue-label';
+      label.textContent = hasLargestList ? 'LARGEST' : 'FIFO';
+      label.title = hasLargestList
+        ? `Showing the ${displayOrders.length} largest resting orders of ${totalOrderCount} at this level`
+        : `Showing the first ${displayOrders.length} FIFO orders of ${totalOrderCount} at this level`;
+      ordersEl.append(label);
+    }
+    for (const order of displayOrders) {
+      const chip = document.createElement('span');
+      const isLargest = summary.largestOrder && order.orderId === summary.largestOrder.orderId;
+      const isWall = summary.wall && order.orderId === summary.wall.orderId;
+      chip.className = `mbo-order mbo-order-${side}${isLargest ? ' mbo-order-largest' : ''}${isWall ? ' mbo-order-wall' : ''}`;
+      chip.textContent = formatVolume(order.size);
+      chip.title = `Order ${order.orderId} · size ${formatVolume(order.size)} · priority ${order.priority}${isWall ? ' · wall' : ''}`;
+      chip.style.flexGrow = String(Math.max(1, Number(order.size) || 1));
+      ordersEl.append(chip);
+    }
+    const remainingOrders = Math.max(0, totalOrderCount - displayOrders.length);
+    if (remainingOrders > 0) {
+      const more = document.createElement('span');
+      more.className = 'mbo-order-more';
+      more.textContent = `+${formatVolume(remainingOrders)}`;
+      more.title = `${remainingOrders} more resting orders at this level`;
+      ordersEl.append(more);
+    }
+
+    const titleParts = [];
+    if (summary.title) titleParts.push(summary.title);
+    if (totalOrderCount > 0) {
+      const topSizes = (largestOrders.length > 0 ? largestOrders : orders)
+        .slice(0, 4)
+        .map((order) => formatVolume(order.size))
+        .join(', ');
+      titleParts.push(
+        `${totalOrderCount} resting orders · total ${formatVolume(level.size)}${topSizes ? ` · largest: ${topSizes}` : ''}`,
+      );
+    }
+    if (titleParts.length > 0) row.title = titleParts.join('\n');
+
+    row.append(priceEl, totalEl, countEl, markersEl, ordersEl);
+    ladder.append(row);
+  };
+
+  for (let i = asks.length - 1; i >= 0; i -= 1) appendRow('ask', asks[i]);
+  const spread = document.createElement('div');
+  spread.className = 'mbo-row mbo-spread';
+  spread.textContent = `Best bid ${bestBid !== null ? formatPriceValue(bestBid, precision) : '—'}  /  Best ask ${bestAsk !== null ? formatPriceValue(bestAsk, precision) : '—'}`;
+  ladder.append(spread);
+  for (const level of bids) appendRow('bid', level);
+  ladder.scrollTop = previousScrollTop;
+}
+
+function stopMboRenderTimer() {
+  if (state.mbo.renderTimer) {
+    clearInterval(state.mbo.renderTimer);
+    state.mbo.renderTimer = 0;
+  }
+}
+
+function startMboRenderTimer() {
+  if (state.mbo.renderTimer) return;
+  // Expire event flashes and activity tags even when no new MBO delta arrives.
+  state.mbo.renderTimer = window.setInterval(() => {
+    if (state.mbo.open) renderMboLadder();
+  }, 1000);
+}
+
+function setMboPanelOpen(open) {
+  state.mbo.open = Boolean(open);
+  if (els.mboPanel) els.mboPanel.hidden = !state.mbo.open;
+  if (els.mboToggle) {
+    els.mboToggle.setAttribute('aria-expanded', state.mbo.open ? 'true' : 'false');
+    els.mboToggle.classList.toggle('mbo-active', state.mbo.open);
+  }
+  if (state.mbo.open) {
+    if (els.settingsPanel && !els.settingsPanel.hidden) openSettingsPanel(false);
+    startMboRenderTimer();
+    sendWs({ type: 'mbo-subscribe', ...MBO_SUBSCRIBE_OPTIONS });
+    renderMboLadder();
+    if (els.mboStatus && !state.mbo.snapshot && !state.mbo.status) {
+      els.mboStatus.textContent = 'Subscribing to MBO…';
+    }
+  } else {
+    stopMboRenderTimer();
+    sendWs({ type: 'mbo-unsubscribe' });
+    renderMboLadder();
   }
 }
 
@@ -1439,6 +1760,14 @@ function settingsSchemaForMode(mode) {
             { value: 'lowest', label: 'Lowest contrast' },
           ] },
         ],
+      },
+      {
+        title: 'MBO absorption / exhaustion overlay',
+        fields: [
+          { key: 'footprint.showMboOverlay', label: 'Show MBO row signals (A/X)', type: 'checkbox' },
+          { key: 'footprint.mboMinVolume', label: 'Minimum aggressive volume for signals', type: 'number', min: 1, max: 100000, step: 1 },
+        ],
+        note: 'Heuristic overlays from live Depth-by-Order activity: A = passive-side absorption, X = aggressive-side exhaustion into a rejected bar extreme. Cancels/pulls are not marked on Footprint because they are too frequent; pull metrics remain in server analytics and the MBO ladder. Resting stop orders are not published in MBO.',
       },
       {
         title: 'Bid x Ask text & imbalance',
@@ -1568,6 +1897,7 @@ function handleSettingsChange(event) {
         settings: state.settings,
         status: state.footprint.status,
         preserveView: true,
+        mboIndex: state.footprint.mboIndex,
       });
       updateOverlays();
     }
@@ -1579,6 +1909,7 @@ function handleSettingsChange(event) {
 
 function openSettingsPanel(open) {
   if (!els.settingsPanel || !els.settingsToggle) return;
+  if (open && state.mbo.open) setMboPanelOpen(false);
   els.settingsPanel.hidden = !open;
   els.settingsToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
   if (open) renderSettingsUI();
@@ -1638,6 +1969,7 @@ function connect() {
     } else if (state.mode === 'tpo') {
       sendWs({ type: 'tpo-subscribe' });
     }
+    if (state.mbo.open) sendWs({ type: 'mbo-subscribe', ...MBO_SUBSCRIBE_OPTIONS });
   });
 
   ws.addEventListener('message', (event) => {
@@ -1680,6 +2012,12 @@ function boot() {
   }
   if (els.settingsClose) {
     els.settingsClose.addEventListener('click', () => openSettingsPanel(false));
+  }
+  if (els.mboToggle) {
+    els.mboToggle.addEventListener('click', () => setMboPanelOpen(!state.mbo.open));
+  }
+  if (els.mboClose) {
+    els.mboClose.addEventListener('click', () => setMboPanelOpen(false));
   }
   if (els.settingsReset) {
     els.settingsReset.addEventListener('click', () => {

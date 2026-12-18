@@ -40,6 +40,8 @@ export interface AppConfig {
   uiPushHz: number;
   topBookLevels: number;
   maxBars: number;
+  /** Enable Rithmic Depth-by-Order (MBO) when the account is entitled. */
+  mboEnabled?: boolean;
   rprotocol?: RProtocolConfig;
   plugin?: PluginConfig;
 }
@@ -106,6 +108,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const topBookLevels = parseInteger(env.TOP_BOOK_LEVELS, 'TOP_BOOK_LEVELS', 10, 1, 100);
   const defaultMaxBars = Math.max(5000, Math.ceil((historyHours * 3600) / barPeriodSec) * 3);
   const maxBars = parseInteger(env.MAX_BARS, 'MAX_BARS', defaultMaxBars, 100, 200000);
+  const mboRaw = env.MBO_ENABLED?.trim().toLowerCase();
+  let mboEnabled = true;
+  if (mboRaw === 'false' || mboRaw === '0' || mboRaw === 'no' || mboRaw === 'off') mboEnabled = false;
+  else if (mboRaw && mboRaw !== 'true' && mboRaw !== '1' && mboRaw !== 'yes' && mboRaw !== 'on') {
+    throw new Error(`MBO_ENABLED must be true or false (received ${JSON.stringify(env.MBO_ENABLED)})`);
+  }
 
   const config: AppConfig = {
     host,
@@ -117,6 +125,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     uiPushHz,
     topBookLevels,
     maxBars,
+    mboEnabled,
   };
 
   if (provider === 'rprotocol') {

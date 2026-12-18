@@ -11,9 +11,12 @@ const OUTBOUND_TEMPLATE_ID: Record<string, number> = {
   ResponseRithmicSystemGatewayInfo: 21,
   ResponseMarketDataUpdate: 101,
   ResponseFrontMonthContract: 114,
+  ResponseDepthByOrderSnapshot: 116,
+  ResponseDepthByOrderUpdates: 118,
   LastTrade: 150,
   BestBidOffer: 151,
   OrderBook: 156,
+  DepthByOrder: 160,
   ResponseTimeBarUpdate: 201,
   ResponseTimeBarReplay: 203,
   ResponseTickBarReplay: 207,
@@ -41,6 +44,9 @@ export interface FakeRithmicOptions {
   resumeRpCode?: string[];
   onResume?: (requestKey: string, resumeUserMsg: string) => void;
   onSubscribe?: (info: FakeConnectionInfo, message: ProtoObject) => void;
+  mboSubscribeRpCode?: string[];
+  dboSnapshotFrames?: (request: ProtoObject, requestId: string) => ProtoObject[];
+  onMboSubscribe?: (info: FakeConnectionInfo, message: ProtoObject) => void;
 }
 
 export interface ReceivedMessage {
@@ -270,6 +276,31 @@ export class FakeRithmicServer {
       });
       if (Number(message.request) === 1) {
         this.options.onSubscribe?.(entry.info, message);
+      }
+      return;
+    }
+
+    if (templateId === 117) {
+      this.sendTyped(entry.ws, 'ResponseDepthByOrderUpdates', {
+        user_msg: requestId ? [requestId] : [],
+        rp_code: this.options.mboSubscribeRpCode ?? ['0'],
+      });
+      if (Number(message.request) === 1) this.options.onMboSubscribe?.(entry.info, message);
+      return;
+    }
+
+    if (templateId === 115) {
+      const id = requestId ?? 'dbo-snapshot';
+      const frames =
+        this.options.dboSnapshotFrames?.(message, id) ?? [
+          { rq_handler_rp_code: [], rp_code: ['0'] },
+        ];
+      for (const frame of frames) {
+        this.sendTyped(entry.ws, 'ResponseDepthByOrderSnapshot', {
+          ...frame,
+          template_id: 116,
+          user_msg: frame.user_msg ?? [id],
+        });
       }
       return;
     }

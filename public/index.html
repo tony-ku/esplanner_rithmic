@@ -28,6 +28,7 @@
       <option value="tpo">TPO</option>
     </select>
     <button id="settings-toggle" class="toolbar-button" type="button" aria-expanded="false" aria-controls="settings-panel">Settings</button>
+    <button id="mbo-toggle" class="toolbar-button" type="button" aria-expanded="false" aria-controls="mbo-panel">MBO Ladder</button>
     <span id="mode-status" class="mode-status" aria-live="polite"></span>
   </div>
 
@@ -87,6 +88,17 @@
     <div class="settings-footer">
       <button id="settings-reset" class="toolbar-button" type="button">Reset to defaults</button>
     </div>
+  </aside>
+
+  <aside id="mbo-panel" class="mbo-panel" hidden aria-label="MBO order book ladder">
+    <div class="settings-header">
+      <strong>MBO Ladder</strong>
+      <button id="mbo-close" class="toolbar-button" type="button" aria-label="Close MBO ladder">Close</button>
+    </div>
+    <div id="mbo-status" class="mbo-status">MBO not connected</div>
+    <div class="mbo-legend">ABS absorb · FILL consumed · PULL cancelled · REFILL replenished · WALL large order · chips: FIFO if ≤6 orders, else largest resting orders</div>
+    <div id="mbo-ladder" class="mbo-ladder" aria-live="off"></div>
+    <div class="mbo-note">Read-only Depth-by-Order. Resting stop orders are not published in MBO.</div>
   </aside>
 
   <script type="module" src="/app.js"></script>

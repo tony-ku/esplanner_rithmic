@@ -11,6 +11,8 @@ export const TEMPLATE_ID = {
   REFERENCE_DATA: 14,
   MD_UPDATE: 100,
   FRONT_MONTH: 113,
+  DEPTH_BY_ORDER_SNAPSHOT: 115,
+  DEPTH_BY_ORDER_UPDATES: 117,
   TIME_BAR_UPDATE: 200,
   TIME_BAR_REPLAY: 202,
   TICK_BAR_REPLAY: 206,
@@ -114,6 +116,36 @@ export function buildMarketDataUpdatePayload(input: {
     request: input.request,
     update_bits: input.updateBits,
   };
+}
+
+export function buildDepthByOrderSnapshotPayload(input: {
+  symbol: string;
+  exchange: string;
+  depthPrice?: number;
+}): ProtoObject {
+  const payload: ProtoObject = {
+    template_id: TEMPLATE_ID.DEPTH_BY_ORDER_SNAPSHOT,
+    symbol: input.symbol,
+    exchange: input.exchange,
+  };
+  if (input.depthPrice !== undefined) payload.depth_price = input.depthPrice;
+  return payload;
+}
+
+export function buildDepthByOrderUpdatesPayload(input: {
+  symbol: string;
+  exchange: string;
+  request: number;
+  depthPrice?: number;
+}): ProtoObject {
+  const payload: ProtoObject = {
+    template_id: TEMPLATE_ID.DEPTH_BY_ORDER_UPDATES,
+    symbol: input.symbol,
+    exchange: input.exchange,
+    request: input.request,
+  };
+  if (input.depthPrice !== undefined) payload.depth_price = input.depthPrice;
+  return payload;
 }
 
 export function buildTimeBarReplayPayload(input: {

@@ -22,6 +22,8 @@ export const DEFAULT_SETTINGS = {
     maxFontSize: 12,
     scaling: 'bar',
     contrast: 'linear',
+    showMboOverlay: true,
+    mboMinVolume: 10,
   },
   tpo: {
     sessions: 'all',
@@ -92,6 +94,8 @@ export function normalizeSettings(raw) {
       maxFontSize: intIn(fpIn.maxFontSize, fp.maxFontSize, 8, 20),
       scaling: oneOf(fpIn.scaling, fp.scaling, ['bar', 'visible', 'chart']),
       contrast: oneOf(fpIn.contrast, fp.contrast, ['linear', 'low', 'lower', 'lowest']),
+      showMboOverlay: bool(fpIn.showMboOverlay, fp.showMboOverlay),
+      mboMinVolume: intIn(fpIn.mboMinVolume, fp.mboMinVolume, 1, 100000),
     },
     tpo: {
       sessions: oneOf(tpoIn.sessions, tpo.sessions, ['all', 'rth', 'evening']),

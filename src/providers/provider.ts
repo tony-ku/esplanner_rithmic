@@ -3,6 +3,9 @@ import type {
   BookSnapshot,
   FootprintTick,
   Instrument,
+  MboOrderEvent,
+  MboSnapshotFrame,
+  MboStatus,
   ProviderError,
   ProviderKind,
   ProviderStatus,
@@ -100,6 +103,17 @@ export type ProviderEvent =
   | { type: 'quote'; quote: Quote }
   | { type: 'book'; book: BookSnapshot }
   | { type: 'officialBar'; bar: Bar }
+  | { type: 'mboStatus'; status: MboStatus }
+  | {
+      type: 'mboSnapshot';
+      symbol: string;
+      exchange: string;
+      frames: MboSnapshotFrame[];
+      sequence?: string;
+      updates: MboOrderEvent[];
+      timeMs: number;
+    }
+  | { type: 'mboUpdate'; updates: MboOrderEvent[]; sequence?: string; timeMs: number }
   | { type: 'streamReady'; atMs: number }
   | { type: 'status'; status: ProviderStatus }
   | { type: 'error'; error: ProviderError };
