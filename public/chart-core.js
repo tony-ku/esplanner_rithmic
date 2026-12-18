@@ -17,6 +17,15 @@ const ctWithoutSeconds = new Intl.DateTimeFormat('en-US', {
   minute: '2-digit',
 });
 
+const ctWithDate = new Intl.DateTimeFormat('en-US', {
+  timeZone: CT_TIME_ZONE,
+  hourCycle: 'h23',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+
 function partsFor(formatter, epochSec) {
   const parts = formatter.formatToParts(new Date(epochSec * 1000));
   const get = (type) => {
@@ -32,6 +41,18 @@ export function formatCT(epochSec, withSeconds = false) {
   if (!Number.isFinite(epochSec)) return '—';
   const parts = partsFor(withSeconds ? ctWithSeconds : ctWithoutSeconds, epochSec);
   return withSeconds ? `${parts.hh}:${parts.mm}:${parts.ss}` : `${parts.hh}:${parts.mm}`;
+}
+
+/** epochSec is Unix epoch seconds (UTC). Returns MM/DD HH:MM in America/Chicago. */
+export function formatCTDateTime(epochSec) {
+  if (!Number.isFinite(epochSec)) return '—';
+  const parts = ctWithDate.formatToParts(new Date(epochSec * 1000));
+  const get = (type) => {
+    const found = parts.find((part) => part.type === type);
+    return found ? found.value : '00';
+  };
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  return `${get('month')}/${get('day')} ${hh}:${get('minute')}`;
 }
 
 /** Visual session classification in CT (display-only, not an exchange calendar). */

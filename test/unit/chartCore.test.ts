@@ -7,6 +7,7 @@ import {
   describePreviousValueArea,
   describeValueArea,
   formatCT,
+  formatCTDateTime,
   formatPercent,
   formatPriceValue,
   formatSignedPrice,
@@ -27,6 +28,9 @@ test('formatCT renders America/Chicago time across DST', () => {
   // Midnight CT is 00:xx, never 24:xx
   assert.equal(formatCT(Date.UTC(2026, 0, 15, 6, 5, 0) / 1000, true), '00:05:00');
   assert.equal(formatCT(Number.NaN), '—');
+  assert.equal(formatCTDateTime(Date.UTC(2026, 0, 15, 14, 30, 5) / 1000), '01/15 08:30');
+  assert.equal(formatCTDateTime(Date.UTC(2026, 6, 15, 13, 30, 5) / 1000), '07/15 08:30');
+  assert.equal(formatCTDateTime(Number.NaN), '—');
 });
 
 test('sessionForEpoch classifies CT day, break and overnight windows', () => {

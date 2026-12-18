@@ -145,8 +145,10 @@ export function createApp(options: CreateAppOptions): AppInstance {
     const rotationTicks = Number.isFinite(rotationTicksRaw) ? Math.floor(rotationTicksRaw) : 4;
     const sourceRaw = typeof req.query.source === 'string' ? req.query.source.toLowerCase() : 'rotation';
     const source = sourceRaw === 'rithmic' ? 'rithmic' : 'rotation';
+    const sessionsRaw = typeof req.query.sessions === 'string' ? Number(req.query.sessions) : 1;
+    const sessions = Number.isFinite(sessionsRaw) ? Math.max(1, Math.min(10, Math.floor(sessionsRaw))) : 1;
     try {
-      const result = await service.getFootprintBars(rotationTicks, source);
+      const result = await service.getFootprintBars(rotationTicks, source, sessions);
       res.json({ ...result, serverTime: Date.now() });
     } catch (error) {
       if (error instanceof Error && /rotationTicks/.test(error.message)) {

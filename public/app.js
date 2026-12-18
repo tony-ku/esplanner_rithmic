@@ -4,6 +4,7 @@ import {
   describePreviousValueArea,
   describeValueArea,
   formatCT,
+  formatCTDateTime,
   formatPriceValue,
   formatVolume,
   mapStatus,
@@ -416,14 +417,27 @@ function updateModeStatus() {
       els.modeStatus.textContent = `Error: ${state.footprint.error}`;
     } else if (status) {
       const parts = [];
-      parts.push(status.state === 'live-only' ? 'live only' : status.state === 'partial' ? 'partial history' : status.state === 'error' ? 'replay failed (live only)' : status.state);
+      parts.push(
+        status.state === 'live-only'
+          ? 'live only'
+          : status.state === 'partial'
+            ? 'partial history'
+            : status.state === 'error'
+              ? status.retrying
+                ? 'history replay failed — retrying (live bars now)'
+                : 'replay failed (live only)'
+              : status.state,
+      );
       if (status.coverageFromSec && status.coverageToSec) {
-        parts.push(`coverage ${formatCT(status.coverageFromSec, false)}–${formatCT(status.coverageToSec, false)} CT`);
+        parts.push(`coverage ${formatCTDateTime(status.coverageFromSec)}–${formatCTDateTime(status.coverageToSec)} CT`);
       }
-      parts.push(`${status.tickCount} ticks`);
+      parts.push(`${formatVolume(status.tickCount)} ticks`);
+      if (Number.isFinite(Number(status.loadMs))) parts.push(`loaded ${(Number(status.loadMs) / 1000).toFixed(1)}s`);
       els.modeStatus.textContent = parts.join(' · ');
+      els.modeStatus.title = status.detail || '';
     } else {
       els.modeStatus.textContent = '';
+      els.modeStatus.title = '';
     }
     return;
   }
@@ -1016,7 +1030,7 @@ function activeSessionKeyFromPayload(payload) {
 
 function footprintConfigKey() {
   const fp = state.settings.footprint;
-  return `${fp.source}:${fp.rotationTicks}`;
+  return `${fp.source}:${fp.rotationTicks}:${fp.historySessions}`;
 }
 
 async function loadFootprintData() {
@@ -1045,7 +1059,7 @@ async function loadFootprintData() {
   updateOverlays();
   sendWs({ type: 'footprint-subscribe', rotationTicks: fp.rotationTicks, source: fp.source });
   try {
-    const url = `/api/footprint-bars?rotationTicks=${encodeURIComponent(fp.rotationTicks)}&source=${encodeURIComponent(fp.source)}`;
+    const url = `/api/footprint-bars?rotationTicks=${encodeURIComponent(fp.rotationTicks)}&source=${encodeURIComponent(fp.source)}&sessions=${encodeURIComponent(fp.historySessions)}`;
     const response = await fetch(url, { cache: 'no-store' });
     const data = await response.json().catch(() => ({}));
     if (token !== state.footprint.requestId) return;
@@ -1375,6 +1389,12 @@ function settingsSchemaForMode(mode) {
         title: 'Bar formation (price rotation)',
         fields: [
           { key: 'footprint.rotationTicks', label: 'Rotation ticks (N)', type: 'number', min: 1, max: 200, step: 1 },
+          { key: 'footprint.historySessions', label: 'History sessions to load', type: 'select', options: [
+            { value: 1, label: 'Current session (fast)' },
+            { value: 2, label: 'Last 2 sessions' },
+            { value: 3, label: 'Last 3 sessions' },
+            { value: 6, label: 'Last 6 sessions' },
+          ] },
           { key: 'footprint.source', label: 'Trade classification', type: 'select', options: [
             { value: 'rotation', label: 'Rotation (tick rule)' },
             { value: 'rithmic', label: 'Rithmic bid/ask' },
@@ -1423,6 +1443,7 @@ function settingsSchemaForMode(mode) {
           { key: 'footprint.imbalancePercent', label: 'Imbalance % of weak side', type: 'number', min: 100, max: 1000, step: 5 },
           { key: 'footprint.weakSideMin', label: 'Weak-side minimum volume', type: 'number', min: 0, max: 100000, step: 1 },
           { key: 'footprint.maxFontSize', label: 'Max font size', type: 'number', min: 8, max: 20, step: 1 },
+          { key: 'footprint.rightMarginBars', label: 'Right margin (bar widths)', type: 'number', min: 0, max: 8, step: 1 },
           { key: 'footprint.highlightPoc', label: 'Highlight volume POC', type: 'checkbox' },
           { key: 'footprint.showCandle', label: 'Show narrow candle', type: 'checkbox' },
           { key: 'footprint.showBarTitle', label: 'Show bar Volume/Delta/Time title', type: 'checkbox' },
@@ -1517,7 +1538,7 @@ function handleSettingsChange(event) {
     value = raw !== '' && Number.isFinite(Number(raw)) && /(Ticks|ticks|bracketMinutes|maxSessions|valueAreaMethod|sessions|display|colorMode|source|profileColor|textColor|scaling|contrast)/.test(key)
       ? raw
       : raw;
-    if (['footprint.ticksPerRow', 'tpo.letterTicks'].includes(key)) value = Number(raw);
+    if (['footprint.ticksPerRow', 'footprint.historySessions', 'tpo.letterTicks'].includes(key)) value = Number(raw);
   } else {
     return;
   }
@@ -1527,7 +1548,8 @@ function handleSettingsChange(event) {
   if (state.mode === 'footprint') {
     const configChanged =
       previous.footprint.rotationTicks !== state.settings.footprint.rotationTicks ||
-      previous.footprint.source !== state.settings.footprint.source;
+      previous.footprint.source !== state.settings.footprint.source ||
+      previous.footprint.historySessions !== state.settings.footprint.historySessions;
     if (configChanged) {
       loadFootprintData();
     } else if (footprintRenderer) {

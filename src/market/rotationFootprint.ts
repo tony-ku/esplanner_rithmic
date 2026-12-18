@@ -25,6 +25,9 @@ export interface FootprintStatus {
   coverageToSec?: number;
   tickCount: number;
   barCount: number;
+  sessionsRequested?: number;
+  loadMs?: number;
+  retrying?: boolean;
   detail?: string;
   updatedAt: number;
 }
@@ -51,6 +54,7 @@ export interface RotationFootprintServiceOptions {
   getInstrument: () => Instrument | undefined;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  retryBaseMs?: number;
   onEvent?: (event: FootprintTrackerEvent) => void;
 }
 
@@ -94,6 +98,7 @@ export class RotationFootprintService {
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly getInstrument: () => Instrument | undefined;
+  private readonly retryBaseMs: number;
   private onEvent?: (event: FootprintTrackerEvent) => void;
 
   private tapeLoaded = false;
@@ -109,6 +114,10 @@ export class RotationFootprintService {
   private coverageToSec?: number;
   private complete = true;
   private errorDetail?: string;
+  private loadMs?: number;
+  private lastRequestedSessions = 1;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private retryAttempt = 0;
   private readonly engines = new Map<string, RotationBarEngine>();
 
   constructor(
@@ -120,6 +129,7 @@ export class RotationFootprintService {
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? defaultSleep;
     this.getInstrument = options.getInstrument;
+    this.retryBaseMs = Math.max(1, options.retryBaseMs ?? 3000);
     this.onEvent = options.onEvent;
   }
 
@@ -134,11 +144,14 @@ export class RotationFootprintService {
   async getBars(
     rotationTicksRaw: number = DEFAULT_ROTATION_TICKS,
     sourceRaw: unknown = 'rotation',
+    maxSessionsRaw: number = 1,
   ): Promise<FootprintBarsResult> {
     const rotationTicks = validateRotationTicks(rotationTicksRaw);
     const source = normalizeSource(sourceRaw);
+    const maxSessions = Math.max(1, Math.min(10, Math.floor(Number(maxSessionsRaw) || 1)));
     this.everRequested = true;
-    await this.ensureLoaded();
+    this.lastRequestedSessions = maxSessions;
+    await this.ensureLoaded(maxSessions);
     const engine = this.getEngine(rotationTicks, source);
     return {
       rotationTicks,
@@ -172,6 +185,9 @@ export class RotationFootprintService {
       ...(this.coverageToSec !== undefined ? { coverageToSec: this.coverageToSec } : {}),
       tickCount: this.tapeTicks.length + this.liveTicks.length,
       barCount: engine ? engine.getBars().length : 0,
+      sessionsRequested: this.lastRequestedSessions,
+      ...(this.loadMs !== undefined ? { loadMs: this.loadMs } : {}),
+      ...(this.retryTimer ? { retrying: true } : {}),
       ...(this.errorDetail ? { detail: this.errorDetail } : {}),
       updatedAt: this.now(),
     };
@@ -198,16 +214,14 @@ export class RotationFootprintService {
   handleStreamReady(): void {
     if (!this.everRequested) return;
     this.logger.info('Rebuilding rotation footprint after stream ready');
-    this.tapeLoaded = false;
+    this.clearRetry();
     this.loadingPromise = null;
     this.errorDetail = undefined;
-    this.tapeTicks = [];
-    this.liveTicks = [];
-    this.engines.clear();
+    this.resetTape();
     this.buffering = true;
     this.bufferedTrades = [];
     this.emit({ type: 'reset' });
-    void this.ensureLoaded().catch((error: unknown) => {
+    void this.ensureLoaded(this.lastRequestedSessions).catch((error: unknown) => {
       this.logger.warn('Rotation footprint rebuild failed', {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -218,65 +232,150 @@ export class RotationFootprintService {
     return `${source}:${rotationTicks}`;
   }
 
-  private async ensureLoaded(): Promise<void> {
-    if (this.tapeLoaded) return;
-    if (this.loadingPromise) return this.loadingPromise;
-    this.loadingPromise = this.loadTape().finally(() => {
-      this.loadingPromise = null;
-    });
-    return this.loadingPromise;
+  private desiredRange(maxSessions: number): { fromSec: number; toSec: number } {
+    const nowMs = this.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    // Replay only completed seconds immediately; no waiting for the current
+    // second to close. Live trades during replay are buffered and applied
+    // only from the boundary after replayEndSec.
+    const replayEndSec = Math.max(1, nowSec - 1);
+    const historyStartSec = Math.max(1, replayEndSec - Math.max(0.01, this.historyHours) * 3600);
+    const sessions = listProfileSessionsBetween(historyStartSec * 1000, nowMs);
+    let loadFromSec = Math.floor(historyStartSec);
+    if (sessions.length > 0) {
+      const selected = sessions.slice(-Math.max(1, maxSessions));
+      const earliestSessionStartSec = Math.floor(selected[0].sessionStartMs / 1000);
+      loadFromSec = Math.max(loadFromSec, earliestSessionStartSec);
+    }
+    loadFromSec = Math.min(loadFromSec, replayEndSec);
+    return { fromSec: Math.max(1, loadFromSec), toSec: replayEndSec };
   }
 
-  private async loadTape(): Promise<void> {
+  private coversRange(fromSec: number): boolean {
+    if (this.historySupported === false) return true;
+    if (!this.tapeLoaded) return false;
+    if (this.errorDetail) return true;
+    if (this.coverageFromSec === undefined) return true;
+    return this.coverageFromSec <= fromSec + 1;
+  }
+
+  private async ensureLoaded(maxSessions: number): Promise<void> {
+    for (;;) {
+      const existing = this.loadingPromise;
+      if (existing) {
+        await existing;
+        continue;
+      }
+      if (this.historySupported === false) return;
+      const range = this.desiredRange(maxSessions);
+      if (this.coversRange(range.fromSec)) return;
+      this.loadingPromise = this.loadTape(maxSessions, range).finally(() => {
+        this.loadingPromise = null;
+      });
+      await this.loadingPromise;
+      return;
+    }
+  }
+
+  private resetTape(): void {
+    this.tapeLoaded = false;
+    this.tapeTicks = [];
+    this.liveTicks = [];
+    this.engines.clear();
+    this.recordFromMs = Number.NEGATIVE_INFINITY;
+    this.coverageFromSec = undefined;
+    this.coverageToSec = undefined;
+    this.loadMs = undefined;
+  }
+
+  private clearRetry(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    this.retryAttempt = 0;
+  }
+
+  private scheduleRetry(): void {
+    if (this.retryTimer || this.historySupported === false) return;
+    const delayMs = Math.min(30000, this.retryBaseMs * 2 ** Math.min(this.retryAttempt, 3));
+    this.retryAttempt += 1;
+    this.logger.info('Scheduling rotation footprint history retry', { delayMs, attempt: this.retryAttempt });
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      void this.retryHistory();
+    }, delayMs);
+    this.retryTimer.unref?.();
+  }
+
+  private async retryHistory(): Promise<void> {
+    if (!this.everRequested || this.loadingPromise) {
+      this.scheduleRetry();
+      return;
+    }
+    const maxSessions = this.lastRequestedSessions;
+    const range = this.desiredRange(maxSessions);
+    this.errorDetail = undefined;
+    this.loadingPromise = this.loadTape(maxSessions, range).finally(() => {
+      this.loadingPromise = null;
+    });
+    try {
+      await this.loadingPromise;
+      if (this.errorDetail) this.scheduleRetry();
+    } catch {
+      this.scheduleRetry();
+    }
+  }
+
+  private async loadTape(
+    maxSessions: number,
+    range: { fromSec: number; toSec: number },
+  ): Promise<void> {
     const instrument = this.getInstrument();
     if (!instrument || !Number.isFinite(instrument.tickSize) || instrument.tickSize <= 0) {
+      this.resetTape();
       this.historySupported = false;
       this.tapeLoaded = true;
       this.errorDetail = 'Instrument is unavailable for rotation footprint';
       this.buffering = false;
-      this.flushBufferedTrades();
+      this.flushBufferedTrades(true);
       return;
     }
-    this.buffering = true;
-    this.bufferedTrades = [];
     const loader: ((request: FootprintTicksRequest) => Promise<FootprintTicksResult>) | undefined =
       this.provider.loadFootprintTicks
         ? this.provider.loadFootprintTicks.bind(this.provider)
         : undefined;
+    const hadTape = this.tapeLoaded || this.engines.size > 0;
+    this.buffering = true;
+    this.bufferedTrades = [];
     if (!loader) {
+      this.resetTape();
       this.historySupported = false;
       this.complete = true;
+      this.errorDetail = undefined;
       this.tapeLoaded = true;
       this.recordFromMs = Number.NEGATIVE_INFINITY;
       this.buffering = false;
+      if (hadTape) this.emit({ type: 'reset' });
       this.flushBufferedTrades(true);
       return;
     }
     this.historySupported = true;
-
-    const nowMs = this.now();
-    const cutoffSec = Math.floor(nowMs / 1000);
-    const historyStartSec = Math.max(1, cutoffSec - Math.max(0.01, this.historyHours) * 3600);
-    const sessions = listProfileSessionsBetween(historyStartSec * 1000, nowMs);
-    const earliestSessionStartSec =
-      sessions.length > 0 ? Math.floor(sessions[0].sessionStartMs / 1000) : Math.floor(historyStartSec);
-    const loadFromSec = Math.max(1, Math.floor(historyStartSec), Math.min(earliestSessionStartSec, cutoffSec));
-    const requestFromSec = Math.max(1, loadFromSec - WARMUP_LOOKBACK_SEC);
+    if (hadTape) {
+      this.resetTape();
+      this.emit({ type: 'reset' });
+    }
+    const requestFromSec = Math.max(1, range.fromSec - WARMUP_LOOKBACK_SEC);
+    const startedRealMs = Date.now();
 
     try {
-      // Wait for the cutoff second to close while buffering live trades so
-      // replay and live data never overlap or leave a gap.
-      const targetMs = (cutoffSec + 1) * 1000 + 25;
-      const delay = targetMs - this.now();
-      if (delay > 0) await this.sleep(delay);
-
       const result = await loader({
         symbol: instrument.symbol,
         exchange: instrument.exchange,
         fromSec: requestFromSec,
-        toSec: cutoffSec,
+        toSec: range.toSec,
       });
-      const maxMs = (cutoffSec + 1) * 1000 - 1;
+      const maxMs = (range.toSec + 1) * 1000 - 1;
       const minMs = requestFromSec * 1000;
       this.tapeTicks = result.ticks.filter(
         (tick) =>
@@ -289,28 +388,43 @@ export class RotationFootprintService {
           Number.isFinite(tick.size) &&
           tick.size > 0,
       );
-      this.recordFromMs = loadFromSec * 1000;
-      this.coverageFromSec = loadFromSec;
-      this.coverageToSec = cutoffSec;
+      this.recordFromMs = range.fromSec * 1000;
+      this.coverageFromSec = range.fromSec;
+      this.coverageToSec = range.toSec;
       this.complete = result.complete;
       this.errorDetail = undefined;
+      this.clearRetry();
+      this.loadMs = Date.now() - startedRealMs;
       this.tapeLoaded = true;
       this.buffering = false;
+      this.logger.info('Rotation footprint tape loaded', {
+        sessions: maxSessions,
+        fromSec: range.fromSec,
+        toSec: range.toSec,
+        ticks: this.tapeTicks.length,
+        loadMs: this.loadMs,
+        complete: result.complete,
+      });
       this.flushBufferedTrades();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.logger.warn('Rotation footprint history replay failed; continuing with live prints only', {
         error: message,
+        fromSec: range.fromSec,
+        toSec: range.toSec,
+        replayMs: Date.now() - startedRealMs,
       });
       this.errorDetail = message;
       this.complete = false;
+      this.loadMs = Date.now() - startedRealMs;
       this.tapeTicks = [];
       this.recordFromMs = Number.NEGATIVE_INFINITY;
       this.coverageFromSec = undefined;
-      this.coverageToSec = cutoffSec;
+      this.coverageToSec = range.toSec;
       this.tapeLoaded = true;
       this.buffering = false;
       this.flushBufferedTrades();
+      this.scheduleRetry();
     }
   }
 

@@ -137,8 +137,9 @@ export class MarketService {
   async getFootprintBars(
     rotationTicks: number,
     source: FootprintClassificationSource,
+    maxSessions = 1,
   ): Promise<FootprintBarsResult> {
-    return this.rotationFootprint.getBars(rotationTicks, source);
+    return this.rotationFootprint.getBars(rotationTicks, source, maxSessions);
   }
 
   getFootprintStatus(

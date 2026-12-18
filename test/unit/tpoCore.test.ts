@@ -268,12 +268,20 @@ test('buildTpoProfiles filters sessions and honors maxSessions', () => {
 
 test('settings normalization and localStorage persistence', () => {
   const normalized = normalizeSettings({
-    footprint: { rotationTicks: 999, ticksPerRow: 3, source: 'bad' },
+    footprint: {
+      rotationTicks: 999,
+      ticksPerRow: 3,
+      source: 'bad',
+      historySessions: 2,
+      rightMarginBars: 99,
+    },
     tpo: { letterTicks: 2, valueAreaPercent: 200, sessions: 'evening' },
   });
   assert.equal(normalized.footprint.rotationTicks, DEFAULT_SETTINGS.footprint.rotationTicks);
   assert.equal(normalized.footprint.ticksPerRow, 1);
   assert.equal(normalized.footprint.source, 'rotation');
+  assert.equal(normalized.footprint.historySessions, 2);
+  assert.equal(normalized.footprint.rightMarginBars, DEFAULT_SETTINGS.footprint.rightMarginBars);
   assert.equal(normalized.tpo.letterTicks, 2);
   assert.equal(normalized.tpo.valueAreaPercent, 70);
   assert.equal(normalized.tpo.sessions, 'evening');

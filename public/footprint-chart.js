@@ -28,6 +28,11 @@ const COLORS = {
   candleDown: '#ff6b8a',
 };
 
+const AXIS_WIDTH = 78;
+const LEFT_PAD = 12;
+const MIN_BAR_WIDTH = 104;
+const MAX_BAR_WIDTH = 560;
+
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
@@ -43,6 +48,7 @@ export class FootprintChart {
     this.settings = null;
     this.status = null;
     this.barOffsetFromEnd = 0;
+    this.barWidth = null;
     this.priceTopRow = null;
     this.zoomPx = null;
     this.layout = null;
@@ -112,21 +118,13 @@ export class FootprintChart {
 
   resetView() {
     this.barOffsetFromEnd = 0;
+    this.barWidth = null;
     this.priceTopRow = null;
     this.zoomPx = null;
     this.render();
   }
 
-  clampView() {
-    const width = this.canvas.clientWidth || 0;
-    const plotWidth = Math.max(1, width - 8 - 66);
-    const slotWidth = this.computeSlotWidth();
-    const visible = Math.max(1, Math.floor(plotWidth / slotWidth));
-    const maxOffset = Math.max(0, this.bars.length - visible);
-    this.barOffsetFromEnd = clamp(Math.round(this.barOffsetFromEnd), 0, maxOffset);
-  }
-
-  computeSlotWidth() {
+  baseSlotWidth() {
     let maxChars = 7;
     for (const bar of this.bars) {
       for (const cell of bar.cells || []) {
@@ -136,7 +134,43 @@ export class FootprintChart {
       }
     }
     const estimated = maxChars * 7.2 + 34;
-    return clamp(Math.round(estimated), 108, 230);
+    return clamp(Math.round(estimated), MIN_BAR_WIDTH, 230);
+  }
+
+  effectiveSlotWidth() {
+    const base = this.baseSlotWidth();
+    if (!Number.isFinite(this.barWidth)) return base;
+    return clamp(this.barWidth, base, MAX_BAR_WIDTH);
+  }
+
+  geometryForWidth(cssWidth) {
+    const settings = this.settings?.footprint ?? {};
+    const slotWidth = this.effectiveSlotWidth();
+    const plotLeft = LEFT_PAD;
+    const plotRight = Math.max(plotLeft + 20, cssWidth - AXIS_WIDTH);
+    const plotWidth = Math.max(20, plotRight - plotLeft);
+    const rightMarginBars = clamp(Number(settings.rightMarginBars ?? 2), 0, 8);
+    const rightMarginPx = clamp(rightMarginBars * slotWidth, 0, plotWidth * 0.45);
+    const barAreaRight = Math.max(plotLeft + slotWidth, plotRight - rightMarginPx);
+    const visibleCount = Math.max(1, Math.floor((barAreaRight - plotLeft) / slotWidth));
+    return {
+      slotWidth,
+      baseSlotWidth: this.baseSlotWidth(),
+      plotLeft,
+      plotRight,
+      plotWidth,
+      rightMarginPx,
+      barAreaRight,
+      visibleCount,
+    };
+  }
+
+  clampView() {
+    const width = this.canvas.clientWidth || 0;
+    if (!width) return;
+    const geometry = this.geometryForWidth(width);
+    const maxOffset = Math.max(0, this.bars.length - geometry.visibleCount);
+    this.barOffsetFromEnd = clamp(Math.round(this.barOffsetFromEnd), 0, maxOffset);
   }
 
   tickSize() {
@@ -186,20 +220,15 @@ export class FootprintChart {
     const tickSize = this.tickSize();
     const precision = this.precision();
     const group = Math.max(1, Math.floor(settings.ticksPerRow ?? 1));
-    const axisWidth = 66;
-    const leftPad = 8;
     const bottomAxis = 34;
     const topPad = settings.showBarTitle === false ? 8 : 38;
-    const plotLeft = leftPad;
-    const plotRight = cssWidth - axisWidth;
+    const geometry = this.geometryForWidth(cssWidth);
+    const { slotWidth, plotLeft, plotRight, plotWidth, rightMarginPx, visibleCount } = geometry;
     const plotTop = topPad;
     const plotBottom = cssHeight - bottomAxis;
-    const plotWidth = Math.max(20, plotRight - plotLeft);
     const plotHeight = Math.max(40, plotBottom - plotTop);
     if (plotRight <= plotLeft + 10 || plotBottom <= plotTop + 10) return;
 
-    const slotWidth = this.computeSlotWidth();
-    const visibleCount = Math.max(1, Math.floor(plotWidth / slotWidth));
     this.barOffsetFromEnd = clamp(this.barOffsetFromEnd, 0, Math.max(0, this.bars.length - visibleCount));
     const endIndex = this.bars.length - this.barOffsetFromEnd;
     const startIndex = Math.max(0, endIndex - visibleCount);
@@ -238,38 +267,43 @@ export class FootprintChart {
 
     const rowCount = maxRow - minRow + 1;
     const minRowHeight = 14;
+    const maxRowHeight = 140;
     const fitPx = plotHeight / rowCount;
     let pxPerRow;
-    let topRow;
+    let topRow = maxRow;
     let overflow = false;
     const savedZoom = Number.isFinite(this.zoomPx) ? this.zoomPx : null;
-    if (savedZoom === null && fitPx >= minRowHeight) {
-      pxPerRow = Math.min(60, fitPx);
-      topRow = maxRow;
-      overflow = false;
-    } else {
-      pxPerRow = savedZoom !== null ? clamp(savedZoom, minRowHeight, 80) : minRowHeight;
-      const visibleRows = Math.max(1, Math.floor(plotHeight / pxPerRow));
-      overflow = rowCount * pxPerRow > plotHeight + 0.5;
-      if (!overflow) {
-        topRow = maxRow;
-        pxPerRow = Math.min(60, plotHeight / rowCount);
+    if (savedZoom === null) {
+      if (fitPx >= minRowHeight) {
+        pxPerRow = Math.min(60, fitPx);
         overflow = false;
       } else {
-        if (this.priceTopRow === null) {
-          const lastBar = visibleBars[visibleBars.length - 1];
-          const closeRow = Math.floor(priceToTicks(lastBar.close, tickSize) / group);
-          topRow = clamp(closeRow + Math.floor(visibleRows / 2), minRow + visibleRows - 1, maxRow);
-        } else {
-          topRow = clamp(this.priceTopRow, minRow + visibleRows - 1, maxRow);
-        }
-        this.priceTopRow = topRow;
+        pxPerRow = minRowHeight;
+        overflow = rowCount * pxPerRow > plotHeight + 0.5;
       }
+    } else {
+      pxPerRow = clamp(savedZoom, minRowHeight, maxRowHeight);
+      overflow = rowCount * pxPerRow > plotHeight + 0.5;
     }
-    if (!overflow) this.priceTopRow = null;
+    if (overflow) {
+      const visibleRows = Math.max(1, Math.floor(plotHeight / pxPerRow));
+      if (this.priceTopRow === null) {
+        const lastBar = visibleBars[visibleBars.length - 1];
+        const closeRow = Math.floor(priceToTicks(lastBar.close, tickSize) / group);
+        topRow = clamp(closeRow + Math.floor(visibleRows / 2), minRow + visibleRows - 1, maxRow);
+      } else {
+        topRow = clamp(Math.round(this.priceTopRow), minRow + visibleRows - 1, maxRow);
+      }
+      this.priceTopRow = topRow;
+    } else {
+      topRow = maxRow;
+      this.priceTopRow = null;
+    }
+    const gridHeight = rowCount * pxPerRow;
+    const gridTop = overflow ? plotTop : plotTop + Math.max(0, (plotHeight - gridHeight) / 2);
     const tickPx = pxPerRow / group;
     const topBoundaryTick = (topRow + 1) * group;
-    const yForTick = (tick) => plotTop + (topBoundaryTick - (tick + 0.5)) * tickPx;
+    const yForTick = (tick) => gridTop + (topBoundaryTick - (tick + 0.5)) * tickPx;
     const rowY = (rowIndex) => yForTick(rowIndex * group + (group - 1) / 2);
     const visibleMinRow = overflow ? topRow - Math.floor(plotHeight / pxPerRow) : minRow;
 
@@ -283,6 +317,9 @@ export class FootprintChart {
       plotWidth,
       plotHeight,
       slotWidth,
+      baseSlotWidth: geometry.baseSlotWidth,
+      rightMarginPx,
+      barAreaRight: geometry.barAreaRight,
       visibleCount,
       startIndex,
       endIndex,
@@ -290,6 +327,7 @@ export class FootprintChart {
       minRow,
       maxRow,
       topRow,
+      gridTop,
       pxPerRow,
       group,
       tickSize,
@@ -578,10 +616,8 @@ export class FootprintChart {
     }
     ctx.textAlign = 'right';
     ctx.fillStyle = COLORS.dim;
-    const hints = this.layout.overflow
-      ? 'Drag / Shift+wheel pan · Ctrl+wheel zoom · dbl-click reset'
-      : 'Wheel scroll · Shift+wheel pan · dbl-click reset';
-    ctx.fillText(hints, plotRight - 6, cssHeight - 13);
+    const hints = 'Wheel zoom · Shift scroll · Ctrl price zoom · drag pan · dbl-click reset';
+    if (plotWidth > 560) ctx.fillText(hints, plotRight - 6, cssHeight - 13);
   }
 
   locateEvent(event) {
@@ -705,29 +741,58 @@ export class FootprintChart {
     const layout = this.layout;
     if (!layout) return;
     event.preventDefault();
-    const settings = this.settings?.footprint ?? {};
-    if (event.ctrlKey) {
-      const current = this.zoomPx ?? layout.pxPerRow;
-      const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
-      this.zoomPx = clamp(current * factor, 14, 80);
+    const rect = this.canvas.getBoundingClientRect();
+    const pointerX = event.clientX - rect.left;
+    const pointerY = event.clientY - rect.top;
+    const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+
+    // Ctrl+wheel (or Alt+wheel): vertical price zoom around the cursor row.
+    if (event.ctrlKey || event.altKey) {
+      const current = Number.isFinite(this.zoomPx) ? this.zoomPx : layout.pxPerRow;
+      const next = clamp(current * factor, 14, 140);
+      if (Math.abs(next - current) < 0.001) return;
+      const rowFloat = clamp(
+        layout.topRow + 0.5 - (pointerY - layout.gridTop) / layout.pxPerRow,
+        layout.minRow,
+        layout.maxRow,
+      );
+      this.zoomPx = next;
+      const rowCount = layout.maxRow - layout.minRow + 1;
+      if (rowCount * next > layout.plotHeight + 0.5) {
+        const desiredTop = rowFloat + (pointerY - layout.plotTop) / next - 0.5;
+        this.priceTopRow = Math.round(desiredTop);
+      } else {
+        this.priceTopRow = null;
+      }
       this.render();
       return;
     }
+
+    // Shift+wheel: horizontal scroll/pan.
     if (event.shiftKey) {
-      const deltaRows = Math.sign(event.deltaY) * (event.deltaMode === 1 ? 2 : 1);
-      const currentTop = this.priceTopRow ?? layout.topRow;
-      this.priceTopRow = currentTop + deltaRows;
-      this.zoomPx = this.zoomPx ?? layout.pxPerRow;
+      const step = event.deltaMode === 1 ? 1 : Math.max(1, Math.round(Math.abs(event.deltaY || event.deltaX) / 40));
+      const direction = event.deltaY > 0 || event.deltaX > 0 ? 1 : -1;
+      this.barOffsetFromEnd += direction * step;
+      this.clampView();
       this.render();
       return;
     }
-    const step = event.deltaMode === 1 ? 1 : Math.max(1, Math.round(Math.abs(event.deltaY) / 40));
-    if (event.deltaY > 0) this.barOffsetFromEnd += step;
-    else if (event.deltaY < 0) this.barOffsetFromEnd -= step;
-    else if (event.deltaX > 0) this.barOffsetFromEnd += Math.max(1, Math.round(event.deltaX / 40));
-    else if (event.deltaX < 0) this.barOffsetFromEnd -= Math.max(1, Math.round(-event.deltaX / 40));
+
+    // Plain wheel: horizontal zoom around the cursor. When following the
+    // latest bar, stay anchored to the right edge.
+    const oldSlot = layout.slotWidth;
+    const nextSlot = clamp(oldSlot * factor, layout.baseSlotWidth, MAX_BAR_WIDTH);
+    if (Math.abs(nextSlot - oldSlot) < 0.01) return;
+    const followingLatest = this.barOffsetFromEnd <= 0;
+    const cursorBar = layout.startIndex + clamp((pointerX - layout.plotLeft) / oldSlot, 0, layout.visibleBars.length);
+    this.barWidth = nextSlot;
+    if (!followingLatest) {
+      const geometry = this.geometryForWidth(layout.cssWidth);
+      const newStart = cursorBar - (pointerX - layout.plotLeft) / geometry.slotWidth;
+      const newEnd = newStart + geometry.visibleCount;
+      this.barOffsetFromEnd = this.bars.length - newEnd;
+    }
     this.clampView();
-    void settings;
     this.render();
   }
 }
