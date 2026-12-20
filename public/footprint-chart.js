@@ -12,6 +12,7 @@ import {
   profileScale,
 } from './footprint-core.js';
 import { annotateFootprintMbo, describeFootprintMbo } from './mbo-core.js';
+import { describeStopRun, evaluateRotatedStopRunForBar } from './stop-run-core.js';
 
 const COLORS = {
   bg: '#150a24',
@@ -29,6 +30,8 @@ const COLORS = {
   candleDown: '#ff6b8a',
   absorb: '#5fe1e8',
   exhaust: '#ff9f43',
+  stopUpper: '#ff7b72',
+  stopLower: '#79c0ff',
 };
 
 const AXIS_WIDTH = 78;
@@ -63,6 +66,7 @@ export class FootprintChart {
     this.onHover = options.onHover ?? null;
     this.bars = [];
     this.barBySeq = new Map();
+    this.barIndexBySeq = new Map();
     this.instrument = null;
     this.settings = null;
     this.status = null;
@@ -108,6 +112,7 @@ export class FootprintChart {
     if (mboIndex !== undefined) this.mboIndex = mboIndex;
     this.bars = Array.isArray(bars) ? [...bars].sort((a, b) => a.seq - b.seq) : [];
     this.barBySeq = new Map(this.bars.map((bar) => [bar.seq, bar]));
+    this.barIndexBySeq = new Map(this.bars.map((bar, index) => [bar.seq, index]));
     if (!preserveView) this.barOffsetFromEnd = 0;
     this.clampView();
     this.render();
@@ -136,6 +141,8 @@ export class FootprintChart {
       }
     }
     this.bars.sort((a, b) => a.seq - b.seq);
+    this.barBySeq = new Map(this.bars.map((bar) => [bar.seq, bar]));
+    this.barIndexBySeq = new Map(this.bars.map((bar, index) => [bar.seq, index]));
     this.clampView();
     this.render();
   }
@@ -234,15 +241,46 @@ export class FootprintChart {
     const maxRowVolume = Math.max(1, stats.maxRowVolume || 1);
     let mboSignalCount = 0;
     let mboMaxBadges = 0;
+    let upperMboExhaustion = false;
+    let lowerMboExhaustion = false;
     for (const row of annotated) {
       if (!row.mbo) continue;
+      if (row.mbo.buyerExhaustion) upperMboExhaustion = true;
+      if (row.mbo.sellerExhaustion) lowerMboExhaustion = true;
       const count = (row.mbo.absorption ? 1 : 0) + (row.mbo.exhaustion ? 1 : 0);
       if (count > 0) {
         mboSignalCount += 1;
         mboMaxBadges = Math.max(mboMaxBadges, Math.min(2, count));
       }
     }
-    bar._fp = { displayRows: annotated, stats, maxRowVolume, mboSignalCount, mboMaxBadges };
+    let stopRun = null;
+    if (fpSettings.showStopRuns !== false) {
+      const index = this.barIndexBySeq.get(bar.seq);
+      if (Number.isInteger(index) && index > 0) {
+        const sweepBar = this.bars[index - 1];
+        const lookback = clamp(Number(fpSettings.stopLookbackBars ?? 3), 1, 50);
+        const priorBarsBeforeSweep = this.bars.slice(
+          Math.max(0, index - 1 - lookback),
+          index - 1,
+        );
+        stopRun = evaluateRotatedStopRunForBar(bar, sweepBar, priorBarsBeforeSweep, {
+          minContracts: fpSettings.stopMinContracts ?? 10,
+          rejectedOnly: fpSettings.stopRejectedOnly === true,
+          upperMboExhaustion: Boolean(sweepBar?._fp?.upperMboExhaustion),
+          lowerMboExhaustion: Boolean(sweepBar?._fp?.lowerMboExhaustion),
+        });
+      }
+    }
+    bar._fp = {
+      displayRows: annotated,
+      stats,
+      maxRowVolume,
+      mboSignalCount,
+      mboMaxBadges,
+      upperMboExhaustion,
+      lowerMboExhaustion,
+      stopRun,
+    };
     return bar._fp;
   }
 
@@ -287,6 +325,11 @@ export class FootprintChart {
     let maxRow = null;
     let chartMaxVolume = 1;
     let visibleMaxVolume = 1;
+    // Prepare the preceding boundary bar first so the first visible bar can
+    // read its MBO exhaustion flags for rotation-confirmed stop estimates.
+    if (startIndex > 0 && this.bars[startIndex - 1]) {
+      this.prepareBar(this.bars[startIndex - 1]);
+    }
     for (const bar of visibleBars) {
       const prepared = this.prepareBar(bar);
       for (const row of prepared.displayRows) {
@@ -405,11 +448,13 @@ export class FootprintChart {
 
     const scaleBasis = settings.scaling ?? 'bar';
     let visibleSignalCount = 0;
+    let visibleStopCount = 0;
 
     for (let slot = 0; slot < visibleBars.length; slot += 1) {
       const bar = visibleBars[slot];
       const prepared = bar._fp ?? this.prepareBar(bar);
       const { displayRows } = prepared;
+      if (prepared.stopRun) visibleStopCount += 1;
       const slotLeft = plotLeft + slot * slotWidth;
       const overlayEnabled = settings.showMboOverlay !== false;
       const maxBadges = overlayEnabled ? Math.min(2, Number(prepared.mboMaxBadges) || 0) : 0;
@@ -683,6 +728,65 @@ export class FootprintChart {
       ctx.restore();
     }
 
+    // Estimated stop-run pills anchored above bar highs / below bar lows.
+    if (settings.showStopRuns !== false && visibleStopCount > 0) {
+      const pillH = 16;
+      ctx.font = '700 9px ui-monospace, Consolas, monospace';
+      ctx.textBaseline = 'middle';
+      for (let slot = 0; slot < visibleBars.length; slot += 1) {
+        const bar = visibleBars[slot];
+        const prepared = bar._fp ?? this.prepareBar(bar);
+        const stopRun = prepared.stopRun;
+        if (!stopRun) continue;
+        const slotLeft = plotLeft + slot * slotWidth;
+        const highRowIndex = Math.floor(priceToTicks(bar.high, tickSize) / group);
+        const lowRowIndex = Math.floor(priceToTicks(bar.low, tickSize) / group);
+        let upperY = null;
+        let lowerY = null;
+        if (stopRun.upper && (!overflow || highRowIndex <= topRow)) {
+          const anchor = rowY(highRowIndex) - pxPerRow / 2;
+          const y = clamp(anchor - pillH - 2, plotTop + 2, plotBottom - pillH - 2);
+          upperY = y;
+        }
+        if (stopRun.lower && (!overflow || lowRowIndex >= visibleMinRow)) {
+          const anchor = rowY(lowRowIndex) + pxPerRow / 2;
+          lowerY = clamp(anchor + 2, plotTop + 2, plotBottom - pillH - 2);
+        }
+        if (upperY !== null && lowerY !== null && lowerY < upperY + pillH + 2) {
+          lowerY = Math.min(plotBottom - pillH - 2, upperY + pillH + 2);
+          if (lowerY < upperY + pillH + 2) upperY = Math.max(plotTop + 2, lowerY - pillH - 2);
+        }
+        const drawPill = (side, sideInfo, y) => {
+          if (!sideInfo || y === null) return;
+          const arrow = side === 'upper' ? '↑' : '↓';
+          const color = side === 'upper' ? COLORS.stopUpper : COLORS.stopLower;
+          const contracts = Math.max(0, Math.round(Number(sideInfo.contracts) || 0));
+          const fullText = `STOP${arrow} ${formatGridNumber(contracts)} @ ${formatPriceValue(sideInfo.triggerPrice, precision)}`;
+          let text = fullText;
+          ctx.font = '700 9px ui-monospace, Consolas, monospace';
+          let textWidth = ctx.measureText(text).width;
+          const maxWidth = Math.max(40, slotWidth - 4);
+          if (textWidth + 10 > maxWidth) {
+            text = `STOP${arrow} ${formatGridNumber(contracts)}`;
+            textWidth = ctx.measureText(text).width;
+          }
+          const pillW = Math.min(maxWidth, Math.max(28, textWidth + 10));
+          const x = clamp(slotLeft + (slotWidth - pillW) / 2, plotLeft + 2, plotRight - pillW - 2);
+          ctx.fillStyle = color;
+          fillRoundedRect(ctx, x, y, pillW, pillH, 4);
+          ctx.strokeStyle = 'rgba(18, 10, 30, 0.6)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = '#140b20';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(text, x + pillW / 2, y + pillH / 2 + 0.5);
+        };
+        drawPill('upper', stopRun.upper, upperY);
+        drawPill('lower', stopRun.lower, lowerY);
+      }
+    }
+
     // Hover crosshair inside plot.
     if (this.hover && this.pointerInside) {
       const slot = this.hover.slot;
@@ -740,7 +844,9 @@ export class FootprintChart {
       ctx.fillStyle = COLORS.dim;
       ctx.fillText(`${formatCT(bar.startTimeMs / 1000, false)}`, slotLeft + 5, plotBottom + 16);
     }
-    const overlayLegend = settings.showMboOverlay !== false && visibleSignalCount > 0 && plotWidth > 300;
+    const showMboLegend = settings.showMboOverlay !== false && visibleSignalCount > 0;
+    const showStopLegend = settings.showStopRuns !== false && visibleStopCount > 0;
+    const overlayLegend = (showMboLegend || showStopLegend) && plotWidth > 300;
     if (overlayLegend) {
       const legendY = cssHeight - 11;
       let lx = 8;
@@ -748,14 +854,27 @@ export class FootprintChart {
       ctx.textAlign = 'left';
       ctx.font = '700 9px ui-monospace, Consolas, monospace';
       ctx.fillStyle = COLORS.dim;
-      ctx.fillText('MBO', lx, legendY);
-      lx += ctx.measureText('MBO').width + 6;
-      const legendItems = [
-        { code: 'A', color: COLORS.absorb, label: 'absorption' },
-        { code: 'X', color: COLORS.exhaust, label: 'exhaustion' },
-      ];
+      const legendTitle = showMboLegend && showStopLegend ? 'MBO+STOP' : showStopLegend ? 'STOPS' : 'MBO';
+      ctx.fillText(legendTitle, lx, legendY);
+      lx += ctx.measureText(legendTitle).width + 6;
+      const legendItems = [];
+      if (showMboLegend) {
+        legendItems.push(
+          { code: 'A', color: COLORS.absorb, label: 'absorption' },
+          { code: 'X', color: COLORS.exhaust, label: 'exhaustion' },
+        );
+      }
+      if (showStopLegend) {
+        legendItems.push(
+          { code: '↑', color: COLORS.stopUpper, label: 'short stops' },
+          { code: '↓', color: COLORS.stopLower, label: 'long stops' },
+        );
+      }
       for (const item of legendItems) {
         const box = 13;
+        ctx.font = '9px ui-monospace, Consolas, monospace';
+        const labelWidth = ctx.measureText(item.label).width;
+        if (lx + box + 4 + labelWidth > plotRight - 4) break;
         ctx.fillStyle = item.color;
         fillRoundedRect(ctx, lx, legendY - box / 2, box, box, 3);
         ctx.strokeStyle = 'rgba(18, 10, 30, 0.55)';
@@ -770,7 +889,7 @@ export class FootprintChart {
         ctx.font = '9px ui-monospace, Consolas, monospace';
         ctx.fillStyle = COLORS.text;
         ctx.fillText(item.label, lx, legendY);
-        lx += ctx.measureText(item.label).width + 10;
+        lx += labelWidth + 10;
       }
     }
     ctx.textAlign = 'right';
@@ -778,7 +897,8 @@ export class FootprintChart {
     ctx.font = '9px ui-monospace, Consolas, monospace';
     ctx.fillStyle = COLORS.dim;
     const hints = 'Wheel zoom · Shift scroll · Ctrl price zoom · drag pan · dbl-click reset';
-    if (plotWidth > (overlayLegend ? 680 : 560)) {
+    const legendBoth = showMboLegend && showStopLegend;
+    if (plotWidth > (overlayLegend ? (legendBoth ? 780 : 680) : 560)) {
       ctx.fillText(hints, plotRight - 6, cssHeight - 11);
     }
   }
@@ -821,6 +941,11 @@ export class FootprintChart {
     const stats = info.prepared.stats;
     const row = info.row;
     const mboText = row && row.mbo ? `\n${describeFootprintMbo(row.mbo)}` : '';
+    const stopText = info.prepared.stopRun
+      ? `\n${describeStopRun(info.prepared.stopRun, {
+          formatPrice: (value) => formatPriceValue(value, this.precision()),
+        })}`
+      : '';
     this.onHover({
       bar: info.bar,
       stats,
@@ -830,8 +955,10 @@ export class FootprintChart {
           `Bar V ${formatVolume(stats.volume)} · Δ ${stats.delta >= 0 ? '+' : ''}${formatVolume(stats.delta)} (${stats.deltaPct.toFixed(1)}%) · POC ${stats.pocPrice !== null ? formatPriceValue(stats.pocPrice, this.precision()) : '—'}\n` +
           `Price ${formatPriceValue(row.priceLow, this.precision())}${row.priceHigh !== row.priceLow ? `–${formatPriceValue(row.priceHigh, this.precision())}` : ''} · Bid ${formatVolume(row.bidVolume)} x Ask ${formatVolume(row.askVolume)}${row.neutralVolume > 0 ? ` · neutral ${formatVolume(row.neutralVolume)}` : ''}\n` +
           `Row total ${formatVolume(row.totalVolume)} · Δ ${row.askVolume - row.bidVolume >= 0 ? '+' : ''}${formatVolume(row.askVolume - row.bidVolume)}${row.askImbalance ? ' · Ask imbalance' : ''}${row.bidImbalance ? ' · Bid imbalance' : ''}` +
+          stopText +
           mboText
-        : `#${info.bar.seq} ${formatCT(info.bar.startTimeMs / 1000, true)}–${formatCT(info.bar.endTimeMs / 1000, true)} CT · V ${formatVolume(stats.volume)} · Δ ${stats.delta >= 0 ? '+' : ''}${formatVolume(stats.delta)}`,
+        : `#${info.bar.seq} ${formatCT(info.bar.startTimeMs / 1000, true)}–${formatCT(info.bar.endTimeMs / 1000, true)} CT · V ${formatVolume(stats.volume)} · Δ ${stats.delta >= 0 ? '+' : ''}${formatVolume(stats.delta)}` +
+          stopText,
       source: this.bars.length ? info.bar.source : null,
     });
   }

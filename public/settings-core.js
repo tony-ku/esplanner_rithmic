@@ -24,6 +24,10 @@ export const DEFAULT_SETTINGS = {
     contrast: 'linear',
     showMboOverlay: true,
     mboMinVolume: 10,
+    showStopRuns: true,
+    stopRejectedOnly: false,
+    stopMinContracts: 10,
+    stopLookbackBars: 3,
   },
   tpo: {
     sessions: 'all',
@@ -96,6 +100,10 @@ export function normalizeSettings(raw) {
       contrast: oneOf(fpIn.contrast, fp.contrast, ['linear', 'low', 'lower', 'lowest']),
       showMboOverlay: bool(fpIn.showMboOverlay, fp.showMboOverlay),
       mboMinVolume: intIn(fpIn.mboMinVolume, fp.mboMinVolume, 1, 100000),
+      showStopRuns: bool(fpIn.showStopRuns, fp.showStopRuns),
+      stopRejectedOnly: bool(fpIn.stopRejectedOnly, fp.stopRejectedOnly),
+      stopMinContracts: intIn(fpIn.stopMinContracts, fp.stopMinContracts, 1, 100000),
+      stopLookbackBars: intIn(fpIn.stopLookbackBars, fp.stopLookbackBars, 1, 50),
     },
     tpo: {
       sessions: oneOf(tpoIn.sessions, tpo.sessions, ['all', 'rth', 'evening']),

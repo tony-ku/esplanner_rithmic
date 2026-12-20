@@ -266,7 +266,10 @@ function applyBarPeriodNote() {
     els.chartNote.textContent = `${label} · CT`;
   } else if (state.mode === 'footprint') {
     const fp = state.settings.footprint;
-    els.chartNote.textContent = `Rotation ${fp.rotationTicks}t · ${fp.source === 'rithmic' ? 'Rithmic bid/ask' : 'Tick rule'}${fp.showMboOverlay !== false ? ' · MBO A/X' : ''}`;
+    const marks = [];
+    if (fp.showMboOverlay !== false) marks.push('MBO A/X');
+    if (fp.showStopRuns !== false) marks.push('STOPS');
+    els.chartNote.textContent = `Rotation ${fp.rotationTicks}t · ${fp.source === 'rithmic' ? 'Rithmic bid/ask' : 'Tick rule'}${marks.length ? ` · ${marks.join(' · ')}` : ''}`;
   } else {
     const tpo = state.settings.tpo;
     els.chartNote.textContent = `TPO · ${tpo.bracketMinutes}m · ${tpo.letterTicks}t/row`;
@@ -1768,6 +1771,16 @@ function settingsSchemaForMode(mode) {
           { key: 'footprint.mboMinVolume', label: 'Minimum aggressive volume for signals', type: 'number', min: 1, max: 100000, step: 1 },
         ],
         note: 'Heuristic overlays from live Depth-by-Order activity: A = passive-side absorption, X = aggressive-side exhaustion into a rejected bar extreme. Cancels/pulls are not marked on Footprint because they are too frequent; pull metrics remain in server analytics and the MBO ladder. Resting stop orders are not published in MBO.',
+      },
+      {
+        title: 'Stop sweep estimates (heuristic)',
+        fields: [
+          { key: 'footprint.showStopRuns', label: 'Show stop sweep estimates', type: 'checkbox' },
+          { key: 'footprint.stopRejectedOnly', label: 'Only show rejected sweeps', type: 'checkbox' },
+          { key: 'footprint.stopMinContracts', label: 'Minimum contracts to show', type: 'number', min: 1, max: 100000, step: 1 },
+          { key: 'footprint.stopLookbackBars', label: 'Stop lookback bars (N)', type: 'number', min: 1, max: 50, step: 1 },
+        ],
+        note: 'Estimates short stops (above prior N-bar high) and long stops (below prior N-bar low) from aggressive contracts traded beyond the trigger. Stop estimates only appear after price rotates the other way: upper short-stop sweeps attach to a following down rotation bar, lower long-stop sweeps attach to a following up rotation bar. Rejected sweeps additionally close back inside the prior range or show MBO exhaustion. Resting stop orders are not published in MBO — treat values as estimates.',
       },
       {
         title: 'Bid x Ask text & imbalance',
