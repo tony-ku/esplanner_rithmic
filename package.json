@@ -2,6 +2,7 @@
   "name": "rithmic-live-chart",
   "version": "0.1.0",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "description": "Local real-time Rithmic futures chart using R|Protocol API and a provider adapter for R|API+ Plugin Mode",
   "type": "module",
   "engines": {
