@@ -17,6 +17,18 @@ A local, read-only real-time chart for Rithmic futures data. It streams **LastTr
 
 *Live chart showing the developing VPOC step line and prior-session VAH/VPOC reference levels.*
 
+### Footprint example
+
+![Footprint chart with confirmed swing bars and pivot stop estimates](docs/footprint-example.png)
+
+*Footprint mode showing confirmed swing rotation bars, raw `bid x ask` volume ladders, diagonal imbalance highlighting, and inferred `STOP↑`/`STOP↓` pivot stop estimates at confirmed rotation extremes.*
+
+### TPO example
+
+![TPO chart with Market Profile letters and volume profile](docs/tpo-example.png)
+
+*TPO mode showing RTH/ON Market Profile letters, value areas, POC, volume bars, and the per-session developing volume profile.*
+
 ---
 
 ## 1. Direct vs Plugin Mode (read this first)
