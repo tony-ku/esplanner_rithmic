@@ -1,13 +1,15 @@
 // Pure inferred stop-run estimates for Footprint bars.
 //
 // Rithmic MBO does not publish resting stop orders. These estimates mark
-// aggressive volume that traded through a prior N-bar high/low; the count
-// includes all aggressive contracts beyond the trigger (stop runs plus ordinary
-// breakout flow cannot be separated from public market data).
+// aggressive volume traded within a small tick band of a confirmed rotation
+// pivot (the extreme of the pivot bar). The count includes all aggressive
+// contracts in that band (stop runs plus ordinary breakout flow cannot be
+// separated from public market data).
 
 const PRICE_EPSILON = 1e-9;
 const DEFAULT_LOOKBACK_BARS = 3;
 const DEFAULT_MIN_CONTRACTS = 10;
+const DEFAULT_PROXIMITY_TICKS = 4;
 
 function num(value) {
   const n = Number(value);
@@ -31,6 +33,12 @@ function clampMinContracts(value) {
   return Math.max(1, Math.min(1_000_000, n));
 }
 
+function clampProximityTicks(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n < 1) return DEFAULT_PROXIMITY_TICKS;
+  return Math.max(1, Math.min(200, n));
+}
+
 function priorReference(priorBars) {
   let priorHigh = null;
   let priorLow = null;
@@ -48,15 +56,12 @@ function priorReference(priorBars) {
 }
 
 /**
- * Evaluate stop-run estimates for one footprint bar against prior bars.
+ * Raw diagnostic: evaluate an own-bar sweep against prior bars.
  *
- * Upper sweep (short stops):
- *   bar.high > priorHigh; contracts = sum(askVolume for cells.price > priorHigh)
- * Lower sweep (long stops):
- *   bar.low < priorLow; contracts = sum(bidVolume for cells.price < priorLow)
- *
- * Rejection is `close <= priorHigh` (upper) / `close >= priorLow` (lower) or
- * an optional MBO exhaustion confirmation passed by the caller.
+ * Upper sweep (short stops): bar.high > priorHigh; contracts = sum(askVolume
+ * for cells strictly above priorHigh). Lower sweep is symmetric. The display
+ * path uses `evaluatePivotStopRun`, which restricts the count to the tick band
+ * around the confirmed rotation pivot.
  */
 export function evaluateBarStopRuns(bar, priorBars, options = {}) {
   if (!bar || typeof bar !== 'object') return null;
@@ -147,52 +152,138 @@ export function rotationDirection(bar) {
 }
 
 /**
- * Evaluate a stop estimate from `sweepBar` and only keep it when `rotationBar`
- * rotates in the opposite direction:
- * - upper sweep -> target rotation bar must be down
- * - lower sweep -> target rotation bar must be up
+ * Evaluate a pivot stop estimate on `pivotBar` only when `nextBar` confirms a
+ * rotation back against it:
+ * - upper sweep (short stops at the pivot high) requires nextBar direction down
+ * - lower sweep (long stops at the pivot low) requires nextBar direction up
  *
- * This is the display rule for Footprint bars: stop runs are only meaningful
- * on the rotation back against the sweep, not while a trend keeps extending.
+ * The count includes only aggressive volume within `proximityTicks` of the
+ * pivot extreme (askVolume in [high - N*tick, high] for upper; bidVolume in
+ * [low, low + N*tick] for lower) that also traded beyond the prior lookback
+ * high/low. The estimate is attached to the pivot bar (not the rotation bar).
  */
-export function evaluateRotatedStopRunForBar(rotationBar, sweepBar, priorBarsBeforeSweep, options = {}) {
-  if (!rotationBar || !sweepBar) return null;
-  const rotation = rotationDirection(rotationBar);
+export function evaluatePivotStopRun(pivotBar, nextBar, priorBars, options = {}) {
+  if (!pivotBar || !nextBar) return null;
+  if (
+    pivotBar.sessionKey &&
+    nextBar.sessionKey &&
+    pivotBar.sessionKey !== nextBar.sessionKey
+  ) {
+    return null;
+  }
+  const rotation = rotationDirection(nextBar);
   if (rotation !== 'up' && rotation !== 'down') return null;
-  const raw = evaluateBarStopRuns(sweepBar, priorBarsBeforeSweep, options);
-  if (!raw) return null;
-  const attached = {};
-  if (rotation === 'down' && raw.upper) {
-    attached.upper = {
-      ...raw.upper,
+  const tickSize = Number(options.tickSize);
+  if (!Number.isFinite(tickSize) || tickSize <= 0) return null;
+  const reference = priorReference(priorBars);
+  if (!reference) return null;
+
+  const minContracts = clampMinContracts(options.minContracts ?? DEFAULT_MIN_CONTRACTS);
+  const rejectedOnly = options.rejectedOnly === true;
+  const proximityTicks = clampProximityTicks(options.proximityTicks ?? DEFAULT_PROXIMITY_TICKS);
+  const high = finitePrice(pivotBar.high);
+  const low = finitePrice(pivotBar.low);
+  const nextClose = finitePrice(nextBar.close);
+  const cells = Array.isArray(pivotBar.cells) ? pivotBar.cells : [];
+
+  const buildSide = (
+    side,
+    triggerPrice,
+    extremePrice,
+    proximityBoundary,
+    contracts,
+    baseRejected,
+    mboExhausted,
+  ) => {
+    if (contracts < minContracts) return null;
+    const rejected = Boolean(baseRejected || mboExhausted);
+    if (rejectedOnly && !rejected) return null;
+    return {
+      side,
+      triggerPrice,
+      extremePrice,
+      proximityTicks,
+      proximityBoundary,
+      contracts,
+      rejected,
+      mboExhausted: Boolean(mboExhausted),
       rotated: true,
-      sweepBarSeq: sweepBar.seq,
+      sweepBarSeq: pivotBar.seq,
+      rotationBarSeq: nextBar.seq,
+      lookbackBars: reference.lookbackBars,
     };
+  };
+
+  let upper = null;
+  if (rotation === 'down' && high !== null && high > reference.priorHigh + PRICE_EPSILON) {
+    const boundary = high - proximityTicks * tickSize;
+    let contracts = 0;
+    for (const cell of cells) {
+      const price = finitePrice(cell?.price);
+      if (price === null) continue;
+      if (price <= reference.priorHigh + PRICE_EPSILON) continue;
+      if (price < boundary - PRICE_EPSILON) continue;
+      if (price > high + PRICE_EPSILON) continue;
+      contracts += Math.max(0, num(cell.askVolume));
+    }
+    const baseRejected = nextClose !== null && nextClose <= reference.priorHigh + PRICE_EPSILON;
+    upper = buildSide(
+      'upper',
+      reference.priorHigh,
+      high,
+      boundary,
+      Math.round(contracts),
+      baseRejected,
+      options.upperMboExhaustion === true,
+    );
   }
-  if (rotation === 'up' && raw.lower) {
-    attached.lower = {
-      ...raw.lower,
-      rotated: true,
-      sweepBarSeq: sweepBar.seq,
-    };
+
+  let lower = null;
+  if (rotation === 'up' && low !== null && low < reference.priorLow - PRICE_EPSILON) {
+    const boundary = low + proximityTicks * tickSize;
+    let contracts = 0;
+    for (const cell of cells) {
+      const price = finitePrice(cell?.price);
+      if (price === null) continue;
+      if (price >= reference.priorLow - PRICE_EPSILON) continue;
+      if (price > boundary + PRICE_EPSILON) continue;
+      if (price < low - PRICE_EPSILON) continue;
+      contracts += Math.max(0, num(cell.bidVolume));
+    }
+    const baseRejected = nextClose !== null && nextClose >= reference.priorLow - PRICE_EPSILON;
+    lower = buildSide(
+      'lower',
+      reference.priorLow,
+      low,
+      boundary,
+      Math.round(contracts),
+      baseRejected,
+      options.lowerMboExhaustion === true,
+    );
   }
-  if (!attached.upper && !attached.lower) return null;
-  return attached;
+
+  if (!upper && !lower) return null;
+  return {
+    ...(upper ? { upper } : {}),
+    ...(lower ? { lower } : {}),
+  };
 }
 
 /**
- * Compute rotation-confirmed stop-run estimates for chronological footprint bars.
+ * Compute rotation-confirmed pivot stop estimates for chronological footprint bars.
  *
- * By default (`rotationOnly !== false`) a sweep on bar i is attached to bar i+1
- * only when that next bar rotates in the opposite direction (down for upper
- * short-stop sweeps, up for lower long-stop sweeps). When `rotationOnly: false`
- * the legacy own-bar sweep behavior is returned (useful for raw diagnostics).
+ * By default (`rotationOnly !== false`) a pivot bar `i` receives an estimate
+ * only when bar `i+1` rotates in the opposite direction, and the estimate is
+ * keyed by the pivot bar's seq. When `rotationOnly: false` the legacy own-bar
+ * sweep behavior is returned keyed by each bar's seq (raw diagnostics).
  *
  * Options:
  * - lookbackBars (default 3): prior bars used for prior high/low
  * - minContracts (default 10): minimum contracts per side to emit
  * - rejectedOnly (default false): only emit rejected/exhaustion sweeps
- * - rotationOnly (default true): require opposite rotation bar confirmation
+ * - rotationOnly (default true): require opposite rotation confirmation
+ * - tickSize: instrument tick size (required for rotation-confirmed pivots)
+ * - proximityTicks (default 4): tick band counted inward from the pivot extreme
  * - getMboExhaustion(bar): optional callback returning
  *   `{ upper?: boolean, lower?: boolean, buyerExhaustion?: boolean, sellerExhaustion?: boolean }`
  */
@@ -229,19 +320,19 @@ export function computeStopRuns(bars, options = {}) {
   }
 
   for (let index = 1; index < sorted.length; index += 1) {
+    const pivotBar = sorted[index - 1];
     const rotationBar = sorted[index];
-    const sweepBar = sorted[index - 1];
-    const priorBarsBeforeSweep = sorted.slice(
+    const priorBarsBeforePivot = sorted.slice(
       Math.max(0, index - 1 - lookbackBars),
       index - 1,
     );
-    const mbo = mboFor(sweepBar);
-    const estimate = evaluateRotatedStopRunForBar(rotationBar, sweepBar, priorBarsBeforeSweep, {
+    const mbo = mboFor(pivotBar);
+    const estimate = evaluatePivotStopRun(pivotBar, rotationBar, priorBarsBeforePivot, {
       ...options,
       upperMboExhaustion: Boolean(mbo?.upper ?? mbo?.buyerExhaustion),
       lowerMboExhaustion: Boolean(mbo?.lower ?? mbo?.sellerExhaustion),
     });
-    if (estimate) result.set(rotationBar.seq, estimate);
+    if (estimate) result.set(pivotBar.seq, estimate);
   }
   return result;
 }
@@ -267,17 +358,20 @@ export function describeStopRun(stopRun, options = {}) {
         ? 'rejected sweep'
         : 'breakout sweep';
     const sweepBar =
-      Number.isFinite(Number(side.sweepBarSeq)) ? ` · swept bar #${Math.round(Number(side.sweepBarSeq))}` : '';
+      Number.isFinite(Number(side.sweepBarSeq)) ? ` · pivot bar #${Math.round(Number(side.sweepBarSeq))}` : '';
+    const proximity = Number.isFinite(Number(side.proximityTicks))
+      ? ` · within ${Math.round(Number(side.proximityTicks))} ticks of pivot`
+      : '';
     const mbo = side.mboExhausted ? ' · MBO exhaustion confirmation' : '';
     lines.push(
-      `Estimated ${label}: ~${formatContracts(side.contracts)} contracts · trigger ${formatPrice(side.triggerPrice)} · extreme ${formatPrice(side.extremePrice)} · ${kind}${sweepBar}${mbo}`,
+      `Estimated ${label}: ~${formatContracts(side.contracts)} contracts · pivot ${formatPrice(side.extremePrice)} · trigger ${formatPrice(side.triggerPrice)}${proximity} · ${kind}${sweepBar}${mbo}`,
     );
   };
   if (stopRun.upper) describeSide('short stops (buy stops above)', stopRun.upper);
   if (stopRun.lower) describeSide('long stops (sell stops below)', stopRun.lower);
   if (lines.length > 0) {
     lines.push(
-      'Stop estimates are inferred from aggressive flow beyond the prior high/low and shown only after an opposite rotation; resting stops are not published.',
+      'Stop estimates are inferred from aggressive volume within a tick band of a confirmed rotation pivot and shown on the pivot bar only after an opposite rotation; resting stops are not published.',
     );
   }
   return lines.join('\n');

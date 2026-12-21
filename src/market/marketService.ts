@@ -13,11 +13,13 @@ import type {
   MboActivityBucket,
   ProviderStatus,
   RotationFootprintBar,
+  RotationMode,
   Trade,
   ValueAreaBucket,
   ValueAreaLevel,
   ValueAreaSource,
 } from '../domain/types.js';
+import type { RotationFormationInput } from '../domain/footprint.js';
 import { MarketState } from '../domain/marketState.js';
 import { RotationFootprintService, type FootprintBarsResult, type FootprintStatus } from './rotationFootprint.js';
 import {
@@ -42,8 +44,12 @@ export type ServiceEvent =
   | {
       type: 'footprintBars';
       rotationTicks: number;
+      rotationMode: RotationMode;
+      minLegTicks: number;
+      retracePct: number;
       source: FootprintClassificationSource;
       bars: RotationFootprintBar[];
+      removedSeqs: number[];
     }
   | { type: 'footprintReset' };
 
@@ -126,8 +132,12 @@ export class MarketService {
           this.emit({
             type: 'footprintBars',
             rotationTicks: event.rotationTicks,
+            rotationMode: event.rotationMode,
+            minLegTicks: event.minLegTicks,
+            retracePct: event.retracePct,
             source: event.source,
             bars: event.bars,
+            removedSeqs: event.removedSeqs,
           });
         } else if (event.type === 'reset') {
           this.emit({ type: 'footprintReset' });
@@ -141,15 +151,17 @@ export class MarketService {
     rotationTicks: number,
     source: FootprintClassificationSource,
     maxSessions = 1,
+    formation?: RotationFormationInput | null,
   ): Promise<FootprintBarsResult> {
-    return this.rotationFootprint.getBars(rotationTicks, source, maxSessions);
+    return this.rotationFootprint.getBars(rotationTicks, source, maxSessions, formation);
   }
 
   getFootprintStatus(
     rotationTicks: number,
     source: FootprintClassificationSource,
+    formation?: RotationFormationInput | null,
   ): FootprintStatus {
-    return this.rotationFootprint.getStatus(rotationTicks, source);
+    return this.rotationFootprint.getStatus(rotationTicks, source, formation);
   }
 
   on(listener: ServiceListener): () => void {

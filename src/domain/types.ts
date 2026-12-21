@@ -198,6 +198,9 @@ export interface FootprintMinute {
 
 export type FootprintClassificationSource = 'rotation' | 'rithmic';
 
+/** `confirmed` = pivot-anchored swing legs with arm/retrace confirmation; `fast` = legacy N-tick trigger split. */
+export type RotationMode = 'confirmed' | 'fast';
+
 /** Chronological print from tick replay or live trades. */
 export interface FootprintTick {
   timeMs: number;
@@ -208,7 +211,7 @@ export interface FootprintTick {
   aggressor?: Aggressor;
 }
 
-/** Price-rotation footprint bar (new bar only after an N-tick reversal from the bar extreme). */
+/** Price-rotation footprint bar (new bar after a confirmed reversal from the bar extreme). */
 export interface RotationFootprintBar {
   seq: number;
   sessionKey: string;
@@ -230,6 +233,9 @@ export interface RotationFootprintBar {
   neutralVolume: number;
   cells: FootprintPriceCell[];
   rotationTicks: number;
+  rotationMode: RotationMode;
+  minLegTicks: number;
+  retracePct: number;
   source: FootprintClassificationSource;
   inProgress: boolean;
 }

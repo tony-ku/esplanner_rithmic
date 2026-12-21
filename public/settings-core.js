@@ -8,6 +8,9 @@ export const DEFAULT_SETTINGS = {
   footprint: {
     source: 'rotation',
     rotationTicks: 4,
+    rotationMode: 'confirmed',
+    minLegTicks: 8,
+    retracePct: 33,
     historySessions: 1,
     ticksPerRow: 1,
     rightMarginBars: 2,
@@ -28,6 +31,7 @@ export const DEFAULT_SETTINGS = {
     stopRejectedOnly: false,
     stopMinContracts: 10,
     stopLookbackBars: 3,
+    stopProximityTicks: 4,
   },
   tpo: {
     sessions: 'all',
@@ -79,11 +83,18 @@ export function normalizeSettings(raw) {
   const tpoIn = input.tpo && typeof input.tpo === 'object' ? input.tpo : {};
   const fp = DEFAULT_SETTINGS.footprint;
   const tpo = DEFAULT_SETTINGS.tpo;
+  const rotationTicks = intIn(fpIn.rotationTicks, fp.rotationTicks, 1, 200);
+  const rotationMode = oneOf(fpIn.rotationMode, fp.rotationMode, ['confirmed', 'fast']);
+  const rawMinLegTicks = intIn(fpIn.minLegTicks, fp.minLegTicks, 1, 400);
+  const minLegTicks = Math.min(400, Math.max(rotationTicks, rawMinLegTicks));
   return {
     version: SETTINGS_VERSION,
     footprint: {
       source: oneOf(fpIn.source, fp.source, ['rotation', 'rithmic']),
-      rotationTicks: intIn(fpIn.rotationTicks, fp.rotationTicks, 1, 200),
+      rotationTicks,
+      rotationMode,
+      minLegTicks,
+      retracePct: intIn(fpIn.retracePct, fp.retracePct, 0, 100),
       historySessions: oneOf(Number(fpIn.historySessions), fp.historySessions, [1, 2, 3, 6]),
       ticksPerRow: oneOf(Number(fpIn.ticksPerRow), fp.ticksPerRow, [1, 2, 4, 8]),
       rightMarginBars: intIn(fpIn.rightMarginBars, fp.rightMarginBars, 0, 8),
@@ -104,6 +115,7 @@ export function normalizeSettings(raw) {
       stopRejectedOnly: bool(fpIn.stopRejectedOnly, fp.stopRejectedOnly),
       stopMinContracts: intIn(fpIn.stopMinContracts, fp.stopMinContracts, 1, 100000),
       stopLookbackBars: intIn(fpIn.stopLookbackBars, fp.stopLookbackBars, 1, 50),
+      stopProximityTicks: intIn(fpIn.stopProximityTicks, fp.stopProximityTicks, 1, 200),
     },
     tpo: {
       sessions: oneOf(tpoIn.sessions, tpo.sessions, ['all', 'rth', 'evening']),

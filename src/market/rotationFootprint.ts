@@ -1,11 +1,20 @@
 import type { Logger } from '../logging.js';
-import { RotationBarEngine, DEFAULT_ROTATION_TICKS, MIN_ROTATION_TICKS, MAX_ROTATION_TICKS } from '../domain/footprint.js';
+import {
+  RotationBarEngine,
+  DEFAULT_ROTATION_TICKS,
+  MIN_ROTATION_TICKS,
+  MAX_ROTATION_TICKS,
+  resolveRotationFormation,
+  type RotationFormation,
+  type RotationFormationInput,
+} from '../domain/footprint.js';
 import { listProfileSessionsBetween } from '../domain/valueArea.js';
 import type {
   FootprintClassificationSource,
   FootprintTick,
   Instrument,
   RotationFootprintBar,
+  RotationMode,
   Trade,
 } from '../domain/types.js';
 import type {
@@ -20,6 +29,9 @@ export interface FootprintStatus {
   state: FootprintTrackerState;
   historySupported: boolean;
   rotationTicks: number;
+  rotationMode: RotationMode;
+  minLegTicks: number;
+  retracePct: number;
   source: FootprintClassificationSource;
   coverageFromSec?: number;
   coverageToSec?: number;
@@ -34,6 +46,9 @@ export interface FootprintStatus {
 
 export interface FootprintBarsResult {
   rotationTicks: number;
+  rotationMode: RotationMode;
+  minLegTicks: number;
+  retracePct: number;
   source: FootprintClassificationSource;
   bars: RotationFootprintBar[];
   status: FootprintStatus;
@@ -43,8 +58,12 @@ export type FootprintTrackerEvent =
   | {
       type: 'bars';
       rotationTicks: number;
+      rotationMode: RotationMode;
+      minLegTicks: number;
+      retracePct: number;
       source: FootprintClassificationSource;
       bars: RotationFootprintBar[];
+      removedSeqs: number[];
     }
   | { type: 'reset' };
 
@@ -145,29 +164,36 @@ export class RotationFootprintService {
     rotationTicksRaw: number = DEFAULT_ROTATION_TICKS,
     sourceRaw: unknown = 'rotation',
     maxSessionsRaw: number = 1,
+    formationRaw?: RotationFormationInput | null,
   ): Promise<FootprintBarsResult> {
     const rotationTicks = validateRotationTicks(rotationTicksRaw);
     const source = normalizeSource(sourceRaw);
+    const formation = resolveRotationFormation(rotationTicks, formationRaw);
     const maxSessions = Math.max(1, Math.min(10, Math.floor(Number(maxSessionsRaw) || 1)));
     this.everRequested = true;
     this.lastRequestedSessions = maxSessions;
     await this.ensureLoaded(maxSessions);
-    const engine = this.getEngine(rotationTicks, source);
+    const engine = this.getEngine(rotationTicks, source, formation);
     return {
       rotationTicks,
+      rotationMode: formation.rotationMode,
+      minLegTicks: formation.minLegTicks,
+      retracePct: formation.retracePct,
       source,
       bars: engine.getBars(),
-      status: this.getStatus(rotationTicks, source),
+      status: this.getStatus(rotationTicks, source, formation),
     };
   }
 
   getStatus(
     rotationTicksRaw: number = DEFAULT_ROTATION_TICKS,
     sourceRaw: unknown = 'rotation',
+    formationRaw?: RotationFormationInput | null,
   ): FootprintStatus {
     const rotationTicks = validateRotationTicks(rotationTicksRaw);
     const source = normalizeSource(sourceRaw);
-    const key = this.engineKey(rotationTicks, source);
+    const formation = resolveRotationFormation(rotationTicks, formationRaw);
+    const key = this.engineKey(rotationTicks, source, formation);
     const engine = this.engines.get(key);
     let state: FootprintTrackerState;
     if (this.loadingPromise && !this.tapeLoaded) state = 'loading';
@@ -180,6 +206,9 @@ export class RotationFootprintService {
       state,
       historySupported: this.historySupported !== false,
       rotationTicks,
+      rotationMode: formation.rotationMode,
+      minLegTicks: formation.minLegTicks,
+      retracePct: formation.retracePct,
       source,
       ...(this.coverageFromSec !== undefined ? { coverageFromSec: this.coverageFromSec } : {}),
       ...(this.coverageToSec !== undefined ? { coverageToSec: this.coverageToSec } : {}),
@@ -228,8 +257,12 @@ export class RotationFootprintService {
     });
   }
 
-  private engineKey(rotationTicks: number, source: FootprintClassificationSource): string {
-    return `${source}:${rotationTicks}`;
+  private engineKey(
+    rotationTicks: number,
+    source: FootprintClassificationSource,
+    formation: RotationFormation,
+  ): string {
+    return `${source}:${rotationTicks}:${formation.rotationMode}:${formation.minLegTicks}:${formation.retracePct}`;
   }
 
   private desiredRange(maxSessions: number): { fromSec: number; toSec: number } {
@@ -442,8 +475,12 @@ export class RotationFootprintService {
     }
   }
 
-  private getEngine(rotationTicks: number, source: FootprintClassificationSource): RotationBarEngine {
-    const key = this.engineKey(rotationTicks, source);
+  private getEngine(
+    rotationTicks: number,
+    source: FootprintClassificationSource,
+    formation: RotationFormation,
+  ): RotationBarEngine {
+    const key = this.engineKey(rotationTicks, source, formation);
     let engine = this.engines.get(key);
     if (engine) return engine;
     const instrument = this.getInstrument();
@@ -451,6 +488,9 @@ export class RotationFootprintService {
     engine = new RotationBarEngine({
       tickSize: instrument.tickSize,
       rotationTicks,
+      rotationMode: formation.rotationMode,
+      minLegTicks: formation.minLegTicks,
+      retracePct: formation.retracePct,
       source,
       recordFromMs: this.recordFromMs,
     });
@@ -462,13 +502,17 @@ export class RotationFootprintService {
 
   private feedEngines(tick: FootprintTick): void {
     for (const engine of this.engines.values()) {
-      const changed = engine.applyTick(tick);
-      if (!changed || changed.length === 0) continue;
+      const delta = engine.applyTick(tick);
+      if (!delta || (delta.bars.length === 0 && delta.removedSeqs.length === 0)) continue;
       this.emit({
         type: 'bars',
         rotationTicks: engine.getRotationTicks(),
+        rotationMode: engine.getRotationMode(),
+        minLegTicks: engine.getMinLegTicks(),
+        retracePct: engine.getRetracePct(),
         source: engine.getSource(),
-        bars: changed,
+        bars: delta.bars,
+        removedSeqs: delta.removedSeqs,
       });
     }
   }

@@ -7,13 +7,28 @@ import type {
   FootprintMinute,
   MboActivityBucket,
   RotationFootprintBar,
+  RotationMode,
 } from '../domain/types.js';
+import { resolveRotationFormation } from '../domain/footprint.js';
 import { MarketState } from '../domain/marketState.js';
 import { MarketService, type ServiceEvent } from './marketService.js';
 
 interface FootprintSubscription {
   rotationTicks: number;
+  rotationMode: RotationMode;
+  minLegTicks: number;
+  retracePct: number;
   source: FootprintClassificationSource;
+}
+
+interface PendingFootprintBars {
+  rotationTicks: number;
+  rotationMode: RotationMode;
+  minLegTicks: number;
+  retracePct: number;
+  source: FootprintClassificationSource;
+  bars: Map<number, RotationFootprintBar>;
+  removedSeqs: Set<number>;
 }
 
 export interface UiHubOptions {
@@ -44,10 +59,7 @@ export class UiHub {
   private readonly pendingBars = new Map<number, Bar>();
   private readonly pendingMinutes = new Map<number, FootprintMinute>();
   private readonly pendingMboActivity = new Map<number, MboActivityBucket>();
-  private readonly pendingFootprintBars = new Map<
-    string,
-    { rotationTicks: number; source: FootprintClassificationSource; bars: Map<number, RotationFootprintBar> }
-  >();
+  private readonly pendingFootprintBars = new Map<string, PendingFootprintBars>();
   private minutesResetPending = false;
   private footprintResetPending = false;
   private mboDirty = false;
@@ -119,6 +131,9 @@ export class UiHub {
       const message = JSON.parse(text) as {
         type?: string;
         rotationTicks?: number;
+        rotationMode?: string;
+        minLegTicks?: number;
+        retracePct?: number;
         source?: string;
         levels?: number;
         depthTicks?: number;
@@ -134,7 +149,12 @@ export class UiHub {
         const n = Math.floor(Number(message.rotationTicks ?? 4));
         const rotationTicks = Number.isFinite(n) && n >= 1 && n <= 200 ? n : 4;
         const source: FootprintClassificationSource = message.source === 'rithmic' ? 'rithmic' : 'rotation';
-        client.footprint = { rotationTicks, source };
+        const formation = resolveRotationFormation(rotationTicks, {
+          rotationMode: message.rotationMode,
+          minLegTicks: message.minLegTicks,
+          retracePct: message.retracePct,
+        });
+        client.footprint = { rotationTicks, ...formation, source };
         return;
       }
       if (message.type === 'tpo-subscribe') {
@@ -176,13 +196,28 @@ export class UiHub {
       return;
     }
     if (event.type === 'footprintBars') {
-      const key = `${event.source}:${event.rotationTicks}`;
+      const key = `${event.source}:${event.rotationTicks}:${event.rotationMode}:${event.minLegTicks}:${event.retracePct}`;
       let entry = this.pendingFootprintBars.get(key);
       if (!entry) {
-        entry = { rotationTicks: event.rotationTicks, source: event.source, bars: new Map() };
+        entry = {
+          rotationTicks: event.rotationTicks,
+          rotationMode: event.rotationMode,
+          minLegTicks: event.minLegTicks,
+          retracePct: event.retracePct,
+          source: event.source,
+          bars: new Map(),
+          removedSeqs: new Set(),
+        };
         this.pendingFootprintBars.set(key, entry);
       }
-      for (const bar of event.bars) entry.bars.set(bar.seq, bar);
+      for (const seq of event.removedSeqs) {
+        entry.bars.delete(seq);
+        entry.removedSeqs.add(seq);
+      }
+      for (const bar of event.bars) {
+        entry.removedSeqs.delete(bar.seq);
+        entry.bars.set(bar.seq, bar);
+      }
       return;
     }
     if (event.type === 'footprintReset') {
@@ -232,8 +267,12 @@ export class UiHub {
     this.pendingMboActivity.clear();
     const footprintBars = [...this.pendingFootprintBars.values()].map((entry) => ({
       rotationTicks: entry.rotationTicks,
+      rotationMode: entry.rotationMode,
+      minLegTicks: entry.minLegTicks,
+      retracePct: entry.retracePct,
       source: entry.source,
       bars: [...entry.bars.values()].sort((a, b) => a.seq - b.seq),
+      removedSeqs: [...entry.removedSeqs].sort((a, b) => a - b),
     }));
     this.pendingFootprintBars.clear();
     const minutesReset = this.minutesResetPending;
@@ -298,6 +337,9 @@ export class UiHub {
         for (const entry of footprintBars) {
           if (
             entry.rotationTicks !== client.footprint.rotationTicks ||
+            entry.rotationMode !== client.footprint.rotationMode ||
+            entry.minLegTicks !== client.footprint.minLegTicks ||
+            entry.retracePct !== client.footprint.retracePct ||
             entry.source !== client.footprint.source
           ) {
             continue;
@@ -305,8 +347,12 @@ export class UiHub {
           this.sendJson(ws, {
             type: 'footprint-bars',
             rotationTicks: entry.rotationTicks,
+            rotationMode: entry.rotationMode,
+            minLegTicks: entry.minLegTicks,
+            retracePct: entry.retracePct,
             source: entry.source,
             bars: entry.bars,
+            removedSeqs: entry.removedSeqs,
             seq: ++this.seq,
           });
         }

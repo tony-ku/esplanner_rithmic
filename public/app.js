@@ -269,7 +269,8 @@ function applyBarPeriodNote() {
     const marks = [];
     if (fp.showMboOverlay !== false) marks.push('MBO A/X');
     if (fp.showStopRuns !== false) marks.push('STOPS');
-    els.chartNote.textContent = `Rotation ${fp.rotationTicks}t · ${fp.source === 'rithmic' ? 'Rithmic bid/ask' : 'Tick rule'}${marks.length ? ` · ${marks.join(' · ')}` : ''}`;
+    const formationLabel = fp.rotationMode === 'fast' ? 'fast rotation' : 'confirmed swing';
+    els.chartNote.textContent = `Rotation ${fp.rotationTicks}t (${formationLabel}) · ${fp.source === 'rithmic' ? 'Rithmic bid/ask' : 'Tick rule'}${marks.length ? ` · ${marks.join(' · ')}` : ''}`;
   } else {
     const tpo = state.settings.tpo;
     els.chartNote.textContent = `TPO · ${tpo.bracketMinutes}m · ${tpo.letterTicks}t/row`;
@@ -1057,7 +1058,29 @@ function activeSessionKeyFromPayload(payload) {
 
 function footprintConfigKey() {
   const fp = state.settings.footprint;
-  return `${fp.source}:${fp.rotationTicks}:${fp.historySessions}`;
+  return `${fp.source}:${fp.rotationTicks}:${fp.rotationMode}:${fp.minLegTicks}:${fp.retracePct}:${fp.historySessions}`;
+}
+
+function footprintSubscribePayload() {
+  const fp = state.settings.footprint;
+  return {
+    rotationTicks: fp.rotationTicks,
+    rotationMode: fp.rotationMode,
+    minLegTicks: fp.minLegTicks,
+    retracePct: fp.retracePct,
+    source: fp.source,
+  };
+}
+
+function footprintMessageMatches(message) {
+  const fp = state.settings.footprint;
+  return (
+    Number(message.rotationTicks) === fp.rotationTicks &&
+    message.rotationMode === fp.rotationMode &&
+    Number(message.minLegTicks) === fp.minLegTicks &&
+    Number(message.retracePct) === fp.retracePct &&
+    message.source === fp.source
+  );
 }
 
 function scheduleFootprintMboRepaint() {
@@ -1134,9 +1157,9 @@ async function loadFootprintData() {
     });
   }
   updateOverlays();
-  sendWs({ type: 'footprint-subscribe', rotationTicks: fp.rotationTicks, source: fp.source });
+  sendWs({ type: 'footprint-subscribe', ...footprintSubscribePayload() });
   try {
-    const url = `/api/footprint-bars?rotationTicks=${encodeURIComponent(fp.rotationTicks)}&source=${encodeURIComponent(fp.source)}&sessions=${encodeURIComponent(fp.historySessions)}`;
+    const url = `/api/footprint-bars?rotationTicks=${encodeURIComponent(fp.rotationTicks)}&rotationMode=${encodeURIComponent(fp.rotationMode)}&minLegTicks=${encodeURIComponent(fp.minLegTicks)}&retracePct=${encodeURIComponent(fp.retracePct)}&source=${encodeURIComponent(fp.source)}&sessions=${encodeURIComponent(fp.historySessions)}`;
     const response = await fetch(url, { cache: 'no-store' });
     const data = await response.json().catch(() => ({}));
     if (token !== state.footprint.requestId) return;
@@ -1392,14 +1415,18 @@ function handleMessage(raw) {
   }
   if (message.type === 'footprint-bars') {
     if (state.mode !== 'footprint' || !footprintRenderer) return;
-    const fp = state.settings.footprint;
-    if (Number(message.rotationTicks) !== fp.rotationTicks || message.source !== fp.source) return;
+    if (!footprintMessageMatches(message)) return;
     const incoming = Array.isArray(message.bars) ? message.bars : [];
-    if (incoming.length === 0) return;
+    const removedSeqs = Array.isArray(message.removedSeqs)
+      ? message.removedSeqs.map((seq) => Number(seq)).filter((seq) => Number.isFinite(seq))
+      : [];
+    if (incoming.length === 0 && removedSeqs.length === 0) return;
     const map = new Map(state.footprint.bars.map((bar) => [bar.seq, bar]));
     for (const bar of incoming) map.set(bar.seq, bar);
+    for (const seq of removedSeqs) map.delete(seq);
     state.footprint.bars = [...map.values()].sort((a, b) => a.seq - b.seq);
-    footprintRenderer.upsertBars(incoming);
+    if (incoming.length > 0) footprintRenderer.upsertBars(incoming);
+    if (removedSeqs.length > 0) footprintRenderer.removeBars(removedSeqs);
     updateOverlays();
     return;
   }
@@ -1721,7 +1748,13 @@ function settingsSchemaForMode(mode) {
       {
         title: 'Bar formation (price rotation)',
         fields: [
+          { key: 'footprint.rotationMode', label: 'Rotation mode', type: 'select', options: [
+            { value: 'confirmed', label: 'Confirmed swing (anti-chop)' },
+            { value: 'fast', label: 'Fast rotation (legacy)' },
+          ] },
           { key: 'footprint.rotationTicks', label: 'Rotation ticks (N)', type: 'number', min: 1, max: 200, step: 1 },
+          { key: 'footprint.minLegTicks', label: 'Minimum leg ticks (arm)', type: 'number', min: 1, max: 400, step: 1 },
+          { key: 'footprint.retracePct', label: 'Retracement confirmation (% of leg)', type: 'number', min: 0, max: 100, step: 1 },
           { key: 'footprint.historySessions', label: 'History sessions to load', type: 'select', options: [
             { value: 1, label: 'Current session (fast)' },
             { value: 2, label: 'Last 2 sessions' },
@@ -1739,7 +1772,7 @@ function settingsSchemaForMode(mode) {
             { value: 8, label: '8 ticks' },
           ] },
         ],
-        note: 'A new bar forms only after price rotates N ticks against the current bar extreme. Every price row always displays raw bid x ask volume.',
+        note: 'Confirmed swing (default): a leg must first extend at least the minimum leg ticks from its origin pivot, then a retracement of at least max(Rotation ticks, Retracement % of leg range) confirms the pivot. The bar splits at the actual pivot extreme, so the retrace prints belong to the new bar; a failed pivot that is taken out before the new leg arms merges back into the prior bar. Fast rotation is the legacy rule: any N-tick move against the running extreme starts a new bar at the trigger print. Minimum leg ticks is clamped to at least Rotation ticks. Every price row always displays raw bid x ask volume.',
       },
       {
         title: 'Bid x Ask profile background',
@@ -1779,8 +1812,9 @@ function settingsSchemaForMode(mode) {
           { key: 'footprint.stopRejectedOnly', label: 'Only show rejected sweeps', type: 'checkbox' },
           { key: 'footprint.stopMinContracts', label: 'Minimum contracts to show', type: 'number', min: 1, max: 100000, step: 1 },
           { key: 'footprint.stopLookbackBars', label: 'Stop lookback bars (N)', type: 'number', min: 1, max: 50, step: 1 },
+          { key: 'footprint.stopProximityTicks', label: 'Proximity to pivot extreme (ticks)', type: 'number', min: 1, max: 200, step: 1 },
         ],
-        note: 'Estimates short stops (above prior N-bar high) and long stops (below prior N-bar low) from aggressive contracts traded beyond the trigger. Stop estimates only appear after price rotates the other way: upper short-stop sweeps attach to a following down rotation bar, lower long-stop sweeps attach to a following up rotation bar. Rejected sweeps additionally close back inside the prior range or show MBO exhaustion. Resting stop orders are not published in MBO — treat values as estimates.',
+        note: 'Pivot stop estimates: only the pivot bar (the last bar before an opposite rotation) is marked, and only at its extreme price. Short stops above a pivot high count askVolume within the configured tick band below that high and above the prior N-bar high; long stops below a pivot low count bidVolume within the band above that low and below the prior N-bar low. Nothing is shown until the next bar rotates against the pivot, and volume earlier in the move is excluded. Rejected estimates additionally close back inside the prior range or show MBO exhaustion. Resting stop orders are not published in MBO — treat values as estimates.',
       },
       {
         title: 'Bid x Ask text & imbalance',
@@ -1899,6 +1933,9 @@ function handleSettingsChange(event) {
   if (state.mode === 'footprint') {
     const configChanged =
       previous.footprint.rotationTicks !== state.settings.footprint.rotationTicks ||
+      previous.footprint.rotationMode !== state.settings.footprint.rotationMode ||
+      previous.footprint.minLegTicks !== state.settings.footprint.minLegTicks ||
+      previous.footprint.retracePct !== state.settings.footprint.retracePct ||
       previous.footprint.source !== state.settings.footprint.source ||
       previous.footprint.historySessions !== state.settings.footprint.historySessions;
     if (configChanged) {
@@ -1977,8 +2014,7 @@ function connect() {
     startPing();
     renderQuoteAndStatus();
     if (state.mode === 'footprint') {
-      const fp = state.settings.footprint;
-      sendWs({ type: 'footprint-subscribe', rotationTicks: fp.rotationTicks, source: fp.source });
+      sendWs({ type: 'footprint-subscribe', ...footprintSubscribePayload() });
     } else if (state.mode === 'tpo') {
       sendWs({ type: 'tpo-subscribe' });
     }

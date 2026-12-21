@@ -12,7 +12,7 @@ import {
   profileScale,
 } from './footprint-core.js';
 import { annotateFootprintMbo, describeFootprintMbo } from './mbo-core.js';
-import { describeStopRun, evaluateRotatedStopRunForBar } from './stop-run-core.js';
+import { describeStopRun, evaluatePivotStopRun } from './stop-run-core.js';
 
 const COLORS = {
   bg: '#150a24',
@@ -111,6 +111,7 @@ export class FootprintChart {
     this.status = status ?? this.status;
     if (mboIndex !== undefined) this.mboIndex = mboIndex;
     this.bars = Array.isArray(bars) ? [...bars].sort((a, b) => a.seq - b.seq) : [];
+    for (const bar of this.bars) delete bar._fp;
     this.barBySeq = new Map(this.bars.map((bar) => [bar.seq, bar]));
     this.barIndexBySeq = new Map(this.bars.map((bar, index) => [bar.seq, index]));
     if (!preserveView) this.barOffsetFromEnd = 0;
@@ -126,7 +127,9 @@ export class FootprintChart {
   }
 
   upsertBars(bars) {
+    const touchedSeqs = new Set();
     for (const bar of Array.isArray(bars) ? bars : []) {
+      touchedSeqs.add(bar.seq);
       const existing = this.barBySeq.get(bar.seq);
       if (existing) {
         const { _fp, ...rest } = existing;
@@ -143,8 +146,41 @@ export class FootprintChart {
     this.bars.sort((a, b) => a.seq - b.seq);
     this.barBySeq = new Map(this.bars.map((bar) => [bar.seq, bar]));
     this.barIndexBySeq = new Map(this.bars.map((bar, index) => [bar.seq, index]));
+    this.invalidatePreparedAround(touchedSeqs);
     this.clampView();
     this.render();
+  }
+
+  /** Remove bars that were merged back into a preceding bar (failed pivots). */
+  removeBars(seqs) {
+    const removed = new Set((Array.isArray(seqs) ? seqs : []).map((seq) => Number(seq)));
+    if (removed.size === 0) return;
+    const affected = new Set();
+    for (const seq of removed) {
+      const index = this.barIndexBySeq.get(seq);
+      if (Number.isInteger(index) && index > 0) affected.add(this.bars[index - 1].seq);
+    }
+    const before = this.bars.length;
+    this.bars = this.bars.filter((bar) => !removed.has(bar.seq));
+    if (this.bars.length === before) return;
+    this.barBySeq = new Map(this.bars.map((bar) => [bar.seq, bar]));
+    this.barIndexBySeq = new Map(this.bars.map((bar, index) => [bar.seq, index]));
+    this.invalidatePreparedAround(affected);
+    this.clampView();
+    this.render();
+  }
+
+  /** Invalidate cached prepared rows for changed bars and their stop-run dependents. */
+  invalidatePreparedAround(seqs) {
+    if (!seqs || seqs.size === 0) return;
+    const lookback = clamp(Number(this.settings?.footprint?.stopLookbackBars ?? 3), 1, 50);
+    for (const seq of seqs) {
+      const index = this.barIndexBySeq.get(seq);
+      if (!Number.isInteger(index)) continue;
+      const from = Math.max(0, index - 1);
+      const to = Math.min(this.bars.length - 1, index + lookback);
+      for (let i = from; i <= to; i += 1) delete this.bars[i]._fp;
+    }
   }
 
   setStatus(status) {
@@ -256,18 +292,20 @@ export class FootprintChart {
     let stopRun = null;
     if (fpSettings.showStopRuns !== false) {
       const index = this.barIndexBySeq.get(bar.seq);
-      if (Number.isInteger(index) && index > 0) {
-        const sweepBar = this.bars[index - 1];
+      if (Number.isInteger(index) && index < this.bars.length - 1) {
+        const nextBar = this.bars[index + 1];
         const lookback = clamp(Number(fpSettings.stopLookbackBars ?? 3), 1, 50);
-        const priorBarsBeforeSweep = this.bars.slice(
-          Math.max(0, index - 1 - lookback),
-          index - 1,
+        const priorBarsBeforePivot = this.bars.slice(
+          Math.max(0, index - lookback),
+          index,
         );
-        stopRun = evaluateRotatedStopRunForBar(bar, sweepBar, priorBarsBeforeSweep, {
+        stopRun = evaluatePivotStopRun(bar, nextBar, priorBarsBeforePivot, {
+          tickSize,
+          proximityTicks: fpSettings.stopProximityTicks ?? fpSettings.rotationTicks ?? 4,
           minContracts: fpSettings.stopMinContracts ?? 10,
           rejectedOnly: fpSettings.stopRejectedOnly === true,
-          upperMboExhaustion: Boolean(sweepBar?._fp?.upperMboExhaustion),
-          lowerMboExhaustion: Boolean(sweepBar?._fp?.lowerMboExhaustion),
+          upperMboExhaustion,
+          lowerMboExhaustion,
         });
       }
     }
@@ -761,7 +799,10 @@ export class FootprintChart {
           const arrow = side === 'upper' ? '↑' : '↓';
           const color = side === 'upper' ? COLORS.stopUpper : COLORS.stopLower;
           const contracts = Math.max(0, Math.round(Number(sideInfo.contracts) || 0));
-          const fullText = `STOP${arrow} ${formatGridNumber(contracts)} @ ${formatPriceValue(sideInfo.triggerPrice, precision)}`;
+          const pivotPrice = Number.isFinite(Number(sideInfo.extremePrice))
+            ? Number(sideInfo.extremePrice)
+            : sideInfo.triggerPrice;
+          const fullText = `STOP${arrow} ${formatGridNumber(contracts)} @ ${formatPriceValue(pivotPrice, precision)}`;
           let text = fullText;
           ctx.font = '700 9px ui-monospace, Consolas, monospace';
           let textWidth = ctx.measureText(text).width;
