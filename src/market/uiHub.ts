@@ -10,6 +10,7 @@ import type {
   RotationMode,
 } from '../domain/types.js';
 import { resolveRotationFormation } from '../domain/footprint.js';
+import type { HeatmapBucket } from '../domain/heatmap.js';
 import { MarketState } from '../domain/marketState.js';
 import { MarketService, type ServiceEvent } from './marketService.js';
 
@@ -46,12 +47,17 @@ interface MboSubscription {
   orders: number;
 }
 
+interface HeatmapSubscription {
+  historyMs: number;
+}
+
 interface ClientState {
   ws: WebSocket;
   needsSnapshot: boolean;
   footprint?: FootprintSubscription;
   tpo?: boolean;
   mbo?: MboSubscription;
+  heatmap?: HeatmapSubscription;
 }
 
 export class UiHub {
@@ -60,8 +66,10 @@ export class UiHub {
   private readonly pendingMinutes = new Map<number, FootprintMinute>();
   private readonly pendingMboActivity = new Map<number, MboActivityBucket>();
   private readonly pendingFootprintBars = new Map<string, PendingFootprintBars>();
+  private readonly pendingHeatmapBuckets = new Map<number, HeatmapBucket>();
   private minutesResetPending = false;
   private footprintResetPending = false;
+  private heatmapResetPending = false;
   private mboDirty = false;
   private dirtyState = true;
   private seq = 0;
@@ -76,7 +84,7 @@ export class UiHub {
 
   constructor(
     private readonly state: MarketState,
-    service: MarketService,
+    private readonly service: MarketService,
     options: UiHubOptions,
   ) {
     this.logger = options.logger.child('ui-hub');
@@ -138,6 +146,10 @@ export class UiHub {
         levels?: number;
         depthTicks?: number;
         orders?: number;
+        historyMs?: number;
+        beforeMs?: number;
+        limitMs?: number;
+        targetMs?: number;
       };
       if (message.type === 'ping') {
         this.sendJson(ws, { type: 'pong', serverTime: Date.now() });
@@ -174,6 +186,41 @@ export class UiHub {
       }
       if (message.type === 'mbo-unsubscribe') {
         delete client.mbo;
+        return;
+      }
+      if (message.type === 'heatmap-subscribe') {
+        const historyRaw = Number(message.historyMs ?? 15 * 60 * 1000);
+        const historyMs = Number.isFinite(historyRaw)
+          ? Math.max(60_000, Math.min(30 * 60_000, Math.floor(historyRaw)))
+          : 15 * 60_000;
+        client.heatmap = { historyMs };
+        this.sendHeatmapSnapshot(client);
+        return;
+      }
+      if (message.type === 'heatmap-unsubscribe') {
+        delete client.heatmap;
+        return;
+      }
+      if (message.type === 'heatmap-history') {
+        const beforeRaw = Number(message.beforeMs);
+        const limitRaw = Number(message.limitMs ?? client.heatmap?.historyMs ?? 15 * 60 * 1000);
+        try {
+          const targetRaw = Number(message.targetMs ?? 1000);
+          const result = this.service.getHeatmapHistory(
+            Number.isFinite(beforeRaw) && beforeRaw > 0 ? beforeRaw : Date.now(),
+            Number.isFinite(limitRaw) ? limitRaw : 15 * 60 * 1000,
+            Number.isFinite(targetRaw) ? targetRaw : 1000,
+          );
+          this.sendJson(ws, { type: 'heatmap-history', ...result, seq: ++this.seq });
+        } catch (error) {
+          this.sendJson(ws, {
+            type: 'heatmap-history',
+            buckets: [],
+            hasMore: false,
+            error: error instanceof Error ? error.message : 'heatmap history unavailable',
+            seq: ++this.seq,
+          });
+        }
         return;
       }
     } catch {
@@ -232,6 +279,14 @@ export class UiHub {
       for (const bucket of event.buckets) this.pendingMboActivity.set(bucket.time, bucket);
       return;
     }
+    if (event.type === 'heatmapBucket') {
+      this.pendingHeatmapBuckets.set(event.bucket.timeMs, event.bucket);
+      return;
+    }
+    if (event.type === 'heatmapReset') {
+      this.heatmapResetPending = true;
+      return;
+    }
     if (event.type === 'state' || event.type === 'status' || event.type === 'instrument' || event.type === 'ready') {
       this.dirtyState = true;
     }
@@ -246,14 +301,32 @@ export class UiHub {
     });
   }
 
+  private sendHeatmapSnapshot(client: ClientState): void {
+    if (!client.heatmap) return;
+    try {
+      const result = this.service.getHeatmapSnapshot(client.heatmap.historyMs);
+      this.sendJson(client.ws, { type: 'heatmap-snapshot', ...result, seq: ++this.seq });
+    } catch (error) {
+      this.sendJson(client.ws, {
+        type: 'heatmap-snapshot',
+        buckets: [],
+        hasMore: false,
+        error: error instanceof Error ? error.message : 'heatmap unavailable',
+        seq: ++this.seq,
+      });
+    }
+  }
+
   private flush(): void {
     if (this.clients.size === 0) {
       this.pendingBars.clear();
       this.pendingMinutes.clear();
       this.pendingMboActivity.clear();
       this.pendingFootprintBars.clear();
+      this.pendingHeatmapBuckets.clear();
       this.minutesResetPending = false;
       this.footprintResetPending = false;
+      this.heatmapResetPending = false;
       this.mboDirty = false;
       this.dirtyState = false;
       return;
@@ -275,10 +348,14 @@ export class UiHub {
       removedSeqs: [...entry.removedSeqs].sort((a, b) => a - b),
     }));
     this.pendingFootprintBars.clear();
+    const heatmapBuckets = [...this.pendingHeatmapBuckets.values()].sort((a, b) => a.timeMs - b.timeMs);
+    this.pendingHeatmapBuckets.clear();
     const minutesReset = this.minutesResetPending;
     this.minutesResetPending = false;
     const footprintReset = this.footprintResetPending;
     this.footprintResetPending = false;
+    const heatmapReset = this.heatmapResetPending;
+    this.heatmapResetPending = false;
     const mboDirty = this.mboDirty;
     this.mboDirty = false;
     const stateDirty = this.dirtyState;
@@ -292,6 +369,7 @@ export class UiHub {
         if (ws.bufferedAmount <= this.lowWaterBytes) {
           this.sendSnapshot(client);
           if (client.mbo) this.sendMboSnapshot(client);
+          if (client.heatmap) this.sendHeatmapSnapshot(client);
           client.needsSnapshot = false;
         }
         continue;
@@ -355,6 +433,21 @@ export class UiHub {
             removedSeqs: entry.removedSeqs,
             seq: ++this.seq,
           });
+        }
+      }
+
+      if (client.heatmap) {
+        if (heatmapReset) {
+          this.sendJson(ws, { type: 'heatmap-reset', seq: ++this.seq });
+          this.sendHeatmapSnapshot(client);
+        } else if (heatmapBuckets.length > 0) {
+          for (let index = 0; index < heatmapBuckets.length; index += 100) {
+            this.sendJson(ws, {
+              type: 'heatmap-update',
+              buckets: heatmapBuckets.slice(index, index + 100),
+              seq: ++this.seq,
+            });
+          }
         }
       }
     }

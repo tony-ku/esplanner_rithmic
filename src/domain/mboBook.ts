@@ -2,6 +2,7 @@
   Aggressor,
   MboActivityBucket,
   MboActivityCell,
+  MboFlowSignal,
   MboLevel,
   MboLevelActivity,
   MboOrder,
@@ -129,6 +130,21 @@ export class MboBookEngine {
   private readonly levelActivity = new Map<string, LevelActivityState>();
   private readonly activityBuckets = new Map<number, Map<number, MboActivityCell>>();
   private readonly dirtyActivityBuckets = new Set<number>();
+  private flowListener?: (signal: MboFlowSignal) => void;
+
+  /** Register a normalized order-flow observer (used by the heatmap engine). */
+  setFlowListener(listener: ((signal: MboFlowSignal) => void) | undefined): void {
+    this.flowListener = listener;
+  }
+
+  private emitFlow(signal: MboFlowSignal): void {
+    if (!this.flowListener) return;
+    try {
+      this.flowListener(signal);
+    } catch {
+      // Analytics observers must never break book processing.
+    }
+  }
 
   setMarket(symbol: string, exchange: string): void {
     if (this.symbol && (this.symbol !== symbol || this.exchange !== exchange)) {
@@ -164,6 +180,28 @@ export class MboBookEngine {
 
   getAnomalyCount(): number {
     return this.anomalies;
+  }
+
+  /** Total resting size per price across bids and asks, sorted by price ascending. */
+  getAggregatedLevels(): Array<{ price: number; bid: number; ask: number }> {
+    const byPrice = new Map<number, { price: number; bid: number; ask: number }>();
+    const addSide = (side: MboSide, map: Map<number, Map<string, MboOrder>>) => {
+      for (const [price, orders] of map) {
+        let total = 0;
+        for (const order of orders.values()) total += order.size;
+        if (total <= 0) continue;
+        let entry = byPrice.get(price);
+        if (!entry) {
+          entry = { price, bid: 0, ask: 0 };
+          byPrice.set(price, entry);
+        }
+        if (side === 'buy') entry.bid = total;
+        else entry.ask = total;
+      }
+    };
+    addSide('buy', this.levels.buy);
+    addSide('sell', this.levels.sell);
+    return [...byPrice.values()].sort((a, b) => a.price - b.price);
   }
 
   getLastUpdateMs(): number | undefined {
@@ -307,6 +345,14 @@ export class MboBookEngine {
         activity.lastRemovalAtMs = eventTime;
         this.addPendingRemoval(existing.side, existing.price, pulled, eventTime, bucketTime, activity);
         this.markActivityDirty(bucketTime);
+        this.emitFlow({
+          timeMs: eventTime,
+          side: existing.side,
+          price: existing.price,
+          ...(consumed > 0 ? { consumedDelta: consumed } : {}),
+          ...(pulled > 0 ? { pulledDelta: pulled } : {}),
+          eventType: consumed > 0 ? 'consume' : 'pull',
+        });
         this.removeInternal(update.orderId);
         changed += 1;
         continue;
@@ -350,6 +396,14 @@ export class MboBookEngine {
             } else {
               activity.lastEventType = 'change';
             }
+            this.emitFlow({
+              timeMs: eventTime,
+              side,
+              price,
+              addedDelta: diff,
+              refill,
+              eventType: refill ? 'refill' : 'add',
+            });
           } else if (diff < 0) {
             const removed = -diff;
             // A CHANGE with reduced size can be a partial fill or a cancel; use
@@ -371,6 +425,14 @@ export class MboBookEngine {
             }
             activity.lastEventType = consumed > 0 ? 'consume' : 'pull';
             this.addPendingRemoval(side, price, pulled, eventTime, bucketTime, activity);
+            this.emitFlow({
+              timeMs: eventTime,
+              side,
+              price,
+              ...(consumed > 0 ? { consumedDelta: consumed } : {}),
+              ...(pulled > 0 ? { pulledDelta: pulled } : {}),
+              eventType: consumed > 0 ? 'consume' : 'pull',
+            });
           } else {
             activity.lastEventType = 'change';
           }
@@ -385,6 +447,13 @@ export class MboBookEngine {
           oldActivity.lastEventType = 'pull';
           oldActivity.lastEventAtMs = eventTime;
           oldActivity.lastRemovalAtMs = eventTime;
+          this.emitFlow({
+            timeMs: eventTime,
+            side: existing.side,
+            price: existing.price,
+            pulledDelta: existing.size,
+            eventType: 'pull',
+          });
           const oldCell = this.getActivityCell(bucketTime, existing.price, eventTime);
           oldCell.lastAtMs = eventTime;
           if (existing.side === 'buy') {
@@ -539,6 +608,14 @@ export class MboBookEngine {
     else cell.askAddedSize += size;
     cell.lastAtMs = eventTime;
     this.markActivityDirty(bucketTime);
+    this.emitFlow({
+      timeMs: eventTime,
+      side,
+      price,
+      addedDelta: size,
+      refill,
+      eventType: refill ? 'refill' : 'add',
+    });
   }
 
   private buildLevelActivity(
@@ -646,6 +723,14 @@ export class MboBookEngine {
           pending.activity.lastEventType = 'consume';
         }
       }
+      this.emitFlow({
+        timeMs: tradeTimeMs,
+        side: pending.side,
+        price: pending.price,
+        consumedDelta: take,
+        pulledDelta: -take,
+        eventType: 'reclassify',
+      });
     }
     for (let i = this.pendingRemovals.length - 1; i >= 0; i -= 1) {
       if (this.pendingRemovals[i].remainingSize <= 0) this.pendingRemovals.splice(i, 1);

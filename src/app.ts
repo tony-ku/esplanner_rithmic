@@ -90,6 +90,15 @@ export function createApp(options: CreateAppOptions): AppInstance {
     logger,
     now: options.now,
     sleep: options.sleep,
+    ...(config.heatmapPersist === true
+      ? {
+          heatmapPersistence: {
+            rootDir: config.heatmapDir ?? path.join(findProjectRoot(), 'data', 'heatmap'),
+            retentionHours: config.heatmapRetentionHours,
+            maxBytes: config.heatmapMaxBytes,
+          },
+        }
+      : {}),
   });
   const uiHub = new UiHub(state, service, {
     pushHz: config.uiPushHz,
@@ -187,6 +196,31 @@ export function createApp(options: CreateAppOptions): AppInstance {
         error: error instanceof Error ? error.message : String(error),
       });
       res.status(500).json({ error: error instanceof Error ? error.message : 'footprint bars unavailable' });
+    }
+  });
+
+  app.get('/api/heatmap', (req, res) => {
+    const fromRaw = typeof req.query.fromMs === 'string' ? Number(req.query.fromMs) : undefined;
+    const toRaw = typeof req.query.toMs === 'string' ? Number(req.query.toMs) : undefined;
+    const beforeRaw = typeof req.query.beforeMs === 'string' ? Number(req.query.beforeMs) : undefined;
+    const historyRaw = typeof req.query.historyMs === 'string' ? Number(req.query.historyMs) : undefined;
+    const limitRaw = typeof req.query.limitMs === 'string' ? Number(req.query.limitMs) : undefined;
+    const targetRaw = typeof req.query.targetMs === 'string' ? Number(req.query.targetMs) : undefined;
+    try {
+      if (fromRaw !== undefined && toRaw !== undefined && Number.isFinite(fromRaw) && Number.isFinite(toRaw)) {
+        res.json(service.getHeatmapRange(fromRaw, toRaw, targetRaw ?? 1000));
+        return;
+      }
+      if (beforeRaw !== undefined && Number.isFinite(beforeRaw)) {
+        res.json(service.getHeatmapHistory(beforeRaw, limitRaw ?? historyRaw ?? 15 * 60 * 1000, targetRaw ?? 1000));
+        return;
+      }
+      res.json(service.getHeatmapSnapshot(historyRaw ?? 15 * 60 * 1000));
+    } catch (error) {
+      logger.warn('Heatmap history request failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({ error: error instanceof Error ? error.message : 'heatmap unavailable' });
     }
   });
 

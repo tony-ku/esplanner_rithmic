@@ -26,6 +26,7 @@
       <option value="candle">Candle</option>
       <option value="footprint">Footprint</option>
       <option value="tpo">TPO</option>
+      <option value="heatmap">Heatmap</option>
     </select>
     <button id="settings-toggle" class="toolbar-button" type="button" aria-expanded="false" aria-controls="settings-panel">Settings</button>
     <button id="mbo-toggle" class="toolbar-button" type="button" aria-expanded="false" aria-controls="mbo-panel">MBO Ladder</button>
@@ -75,6 +76,26 @@
       <div id="va-labels" class="va-labels" aria-hidden="true"></div>
       <canvas id="footprint-canvas" class="mode-canvas footprint-canvas" aria-label="Footprint chart"></canvas>
       <canvas id="tpo-canvas" class="mode-canvas tpo-canvas" aria-label="TPO chart"></canvas>
+      <canvas id="heatmap-canvas" class="mode-canvas heatmap-canvas" aria-label="Liquidity heatmap"></canvas>
+      <div id="heatmap-controls" class="heatmap-controls" role="group" aria-label="Heatmap controls">
+        <label class="heatmap-brightness" for="heatmap-brightness">
+          Brightness
+          <input id="heatmap-brightness" type="range" min="25" max="200" step="5" value="100" aria-label="Liquidity color brightness" />
+        </label>
+        <span id="heatmap-brightness-value" class="heatmap-brightness-value">100%</span>
+        <span class="heatmap-zoom-group" role="group" aria-label="Vertical price zoom">
+          <span class="heatmap-zoom-label">Price</span>
+          <button id="heatmap-price-out" class="heatmap-zoom-btn" type="button" title="Zoom out price axis (wider price range)" aria-label="Zoom out price axis">−</button>
+          <button id="heatmap-price-in" class="heatmap-zoom-btn" type="button" title="Zoom in price axis (taller price rows)" aria-label="Zoom in price axis">+</button>
+        </span>
+        <span class="heatmap-zoom-group" role="group" aria-label="Horizontal time zoom">
+          <span class="heatmap-zoom-label">Time</span>
+          <button id="heatmap-time-out" class="heatmap-zoom-btn" type="button" title="Zoom out time axis (show more history)" aria-label="Zoom out time axis">−</button>
+          <button id="heatmap-time-in" class="heatmap-zoom-btn" type="button" title="Zoom in time axis" aria-label="Zoom in time axis">+</button>
+        </span>
+        <button id="heatmap-live" class="toolbar-button heatmap-live" type="button" title="Follow the latest data">Live</button>
+        <span class="heatmap-control-hint">wheel = time zoom · wheel on price axis = price zoom · drag = pan</span>
+      </div>
     </div>
     <div id="last-bar" class="last-bar">&mdash;</div>
   </main>

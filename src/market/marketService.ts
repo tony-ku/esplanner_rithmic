@@ -20,8 +20,17 @@ import type {
   ValueAreaSource,
 } from '../domain/types.js';
 import type { RotationFormationInput } from '../domain/footprint.js';
+import {
+  HEATMAP_BUCKET_MS,
+  HEATMAP_MAX_HISTORY_PAGE_MS,
+  aggregateHeatmapBuckets,
+  normalizeHeatmapTargetMs,
+  type HeatmapBucket,
+  type HeatmapSource,
+} from '../domain/heatmap.js';
 import { MarketState } from '../domain/marketState.js';
 import { RotationFootprintService, type FootprintBarsResult, type FootprintStatus } from './rotationFootprint.js';
+import { HeatmapDiskStore, type HeatmapStoreInfo } from './heatmapStore.js';
 import {
   ProviderException,
   type MarketDataProvider,
@@ -41,6 +50,8 @@ export type ServiceEvent =
   | { type: 'minutesReset' }
   | { type: 'mbo' }
   | { type: 'mboActivity'; buckets: MboActivityBucket[] }
+  | { type: 'heatmapBucket'; bucket: HeatmapBucket }
+  | { type: 'heatmapReset' }
   | {
       type: 'footprintBars';
       rotationTicks: number;
@@ -55,12 +66,42 @@ export type ServiceEvent =
 
 export type ServiceListener = (event: ServiceEvent) => void;
 
+export interface HeatmapPersistenceOptions {
+  rootDir: string;
+  retentionHours?: number;
+  maxBytes?: number;
+}
+
 export interface MarketServiceOptions {
   historyHours: number;
   periodSec: number;
   logger: Logger;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  heatmapPersistence?: HeatmapPersistenceOptions;
+}
+
+export interface HeatmapCoverage {
+  fromMs?: number;
+  toMs?: number;
+  bucketCount: number;
+  memoryFromMs?: number;
+  memoryToMs?: number;
+  retainedFromMs?: number;
+  retainedToMs?: number;
+}
+
+export interface HeatmapBucketsResult {
+  buckets: HeatmapBucket[];
+  coverage: HeatmapCoverage;
+  source?: HeatmapSource;
+  bucketMs: number;
+  historyMs: number;
+  hasMore: boolean;
+  persistence: HeatmapStoreInfo;
+  mbo: ReturnType<MarketState['getMboStatus']>;
+  instrument?: { symbol: string; exchange: string; tickSize: number; pricePrecision: number };
+  serverTime: number;
 }
 
 interface CurrentProfileSeed {
@@ -110,6 +151,9 @@ export class MarketService {
   private profileBuffer: Trade[] | null = null;
   private profileRefreshToken = 0;
   private profileBoundaryTimer?: NodeJS.Timeout;
+  private heatmapTimer?: NodeJS.Timeout;
+  private heatmapNamespaceKey = '';
+  private readonly heatmapStore?: HeatmapDiskStore;
   private readonly unsubscribeProvider: () => void;
   readonly rotationFootprint: RotationFootprintService;
 
@@ -144,6 +188,12 @@ export class MarketService {
         }
       },
     });
+    if (options.heatmapPersistence) {
+      this.heatmapStore = new HeatmapDiskStore({
+        ...options.heatmapPersistence,
+        logger: this.logger,
+      });
+    }
     this.unsubscribeProvider = provider.on((event) => this.handleProviderEvent(event));
   }
 
@@ -169,6 +219,173 @@ export class MarketService {
     return () => this.listeners.delete(listener);
   }
 
+  private configureHeatmapInstrument(instrument: Instrument): void {
+    const key = `${instrument.symbol}/${instrument.exchange}`;
+    if (key === this.heatmapNamespaceKey) return;
+    const hadPrevious = this.heatmapNamespaceKey !== '';
+    this.heatmapNamespaceKey = key;
+    try {
+      this.heatmapStore?.setNamespace(instrument.symbol, instrument.exchange);
+    } catch (error) {
+      this.logger.warn('Unable to configure heatmap history namespace', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (hadPrevious) this.emit({ type: 'heatmapReset' });
+  }
+
+  private startHeatmapTimer(): void {
+    if (this.heatmapTimer) return;
+    this.heatmapTimer = setInterval(() => {
+      try {
+        this.flushHeatmap();
+      } catch (error) {
+        this.logger.warn('Heatmap bucket flush failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }, HEATMAP_BUCKET_MS);
+    this.heatmapTimer.unref?.();
+  }
+
+  /** Finalize due heatmap buckets, persist them and notify subscribers. */
+  flushHeatmap(nowMs: number = this.now()): HeatmapBucket[] {
+    const buckets = this.state.advanceHeatmap(nowMs);
+    for (const bucket of buckets) {
+      try {
+        this.heatmapStore?.append(bucket);
+      } catch (error) {
+        this.logger.debug('Heatmap history append failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      this.emit({ type: 'heatmapBucket', bucket });
+    }
+    return buckets;
+  }
+
+  private heatmapStoreInfo(): HeatmapStoreInfo {
+    return (
+      this.heatmapStore?.getInfo() ?? {
+        enabled: false,
+        namespace: this.heatmapNamespaceKey,
+        segmentCount: 0,
+        totalBytes: 0,
+        retentionHours: 0,
+        maxBytes: 0,
+      }
+    );
+  }
+
+  private buildHeatmapResult(
+    fromMs: number,
+    toMs: number,
+    targetMs: number,
+    historyMs: number,
+  ): HeatmapBucketsResult {
+    const persistence = this.heatmapStoreInfo();
+    const disk = this.heatmapStore?.loadRange(fromMs, toMs) ?? [];
+    const memory = this.state.getHeatmapBuckets(fromMs, toMs);
+    const memoryCoverage = this.state.getHeatmapMemoryCoverage();
+    const byTime = new Map<number, HeatmapBucket>();
+    for (const bucket of disk) byTime.set(bucket.timeMs, bucket);
+    for (const bucket of memory) byTime.set(bucket.timeMs, bucket);
+    const raw = [...byTime.values()].sort((a, b) => a.timeMs - b.timeMs);
+    const last = raw[raw.length - 1];
+    const first = raw[0];
+    const coverage: HeatmapCoverage = {
+      bucketCount: raw.length,
+      ...(first ? { fromMs: first.timeMs } : {}),
+      ...(last ? { toMs: last.timeMs + (last.durationMs || HEATMAP_BUCKET_MS) } : {}),
+      ...(memoryCoverage.fromMs !== undefined ? { memoryFromMs: memoryCoverage.fromMs } : {}),
+      ...(memoryCoverage.toMs !== undefined ? { memoryToMs: memoryCoverage.toMs } : {}),
+      ...(persistence.retainedFromMs !== undefined ? { retainedFromMs: persistence.retainedFromMs } : {}),
+      ...(persistence.retainedToMs !== undefined ? { retainedToMs: persistence.retainedToMs } : {}),
+    };
+    const buckets = aggregateHeatmapBuckets(raw, targetMs);
+    const instrument = this.state.instrument;
+    const hasMore =
+      (persistence.enabled && persistence.retainedFromMs !== undefined && persistence.retainedFromMs < fromMs - 1) ||
+      (memoryCoverage.fromMs !== undefined && memoryCoverage.fromMs < fromMs - 1);
+    return {
+      buckets,
+      coverage,
+      ...(last ? { source: last.source } : {}),
+      bucketMs: targetMs,
+      historyMs,
+      hasMore,
+      persistence,
+      mbo: this.state.getMboStatus(),
+      ...(instrument
+        ? {
+            instrument: {
+              symbol: instrument.symbol,
+              exchange: instrument.exchange,
+              tickSize: instrument.tickSize,
+              pricePrecision: instrument.pricePrecision,
+            },
+          }
+        : {}),
+      serverTime: this.now(),
+    };
+  }
+
+  /** Recent heatmap snapshot (1-second columns by default) for initial chart paint. */
+  getHeatmapSnapshot(historyMs: number = 15 * 60 * 1000, nowMs: number = this.now()): HeatmapBucketsResult {
+    const requested = Number(historyMs);
+    const clamped =
+      Number.isFinite(requested) && requested > 0
+        ? Math.max(60_000, Math.min(30 * 60_000, Math.floor(requested)))
+        : 15 * 60_000;
+    return this.buildHeatmapResult(nowMs - clamped, nowMs + 1, 1000, clamped);
+  }
+
+  /**
+   * Older history page before `beforeMs`. Pages can span up to two hours so a
+   * zoomed-out viewport can be filled with adaptive-resolution columns
+   * (1 s for short pages, 5 s/15 s for wide pages) in one request.
+   */
+  getHeatmapHistory(
+    beforeMs: number,
+    limitMs: number = 15 * 60 * 1000,
+    targetMs: number = 1000,
+  ): HeatmapBucketsResult {
+    const requestedTo = Number(beforeMs);
+    const toMs = Number.isFinite(requestedTo) && requestedTo > 0 ? Math.floor(requestedTo) : this.now();
+    const requestedLimit = Number(limitMs);
+    const limit =
+      Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.max(60_000, Math.min(HEATMAP_MAX_HISTORY_PAGE_MS, Math.floor(requestedLimit)))
+        : 15 * 60_000;
+    const target = normalizeHeatmapTargetMs(targetMs, 1000);
+    // Skip recorded gaps (overnight/weekend breaks) so a page request returns
+    // actual columns when older history exists. The search is bounded by the
+    // configured retention (and a hard page cap) so an explicit history request
+    // cannot scan an unbounded archive.
+    const info = this.heatmapStoreInfo();
+    const retentionMs = info.enabled ? info.retentionHours * 60 * 60 * 1000 : 15 * 60 * 1000;
+    const maxPages = Math.max(1, Math.min(400, Math.ceil(retentionMs / limit) + 1));
+    let cursor = toMs;
+    let result = this.buildHeatmapResult(cursor - limit, cursor, target, limit);
+    for (let page = 0; page < maxPages && result.buckets.length === 0 && result.hasMore; page += 1) {
+      cursor -= limit;
+      result = this.buildHeatmapResult(cursor - limit, cursor, target, limit);
+    }
+    if (result.buckets.length === 0) result.hasMore = false;
+    return result;
+  }
+
+  getHeatmapRange(
+    fromMs: number,
+    toMs: number,
+    targetMs: number = 1000,
+  ): HeatmapBucketsResult {
+    const from = Number.isFinite(Number(fromMs)) ? Math.max(0, Math.floor(Number(fromMs))) : 0;
+    const to = Number.isFinite(Number(toMs)) && Number(toMs) > from ? Math.floor(Number(toMs)) : this.now() + 1;
+    const target = normalizeHeatmapTargetMs(targetMs, 1000);
+    return this.buildHeatmapResult(from, to, target, to - from);
+  }
+
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
@@ -184,8 +401,10 @@ export class MarketService {
       const streamCutoffSec = Math.floor(this.now() / 1000);
       if (!this.state.instrument) {
         this.state.setInstrument(instrument);
+        this.configureHeatmapInstrument(instrument);
         this.emit({ type: 'instrument', instrument });
       }
+      this.startHeatmapTimer();
 
       const nowMs = this.now();
       const nowSec = Math.floor(nowMs / 1000);
@@ -247,6 +466,10 @@ export class MarketService {
               false,
             );
       this.logger.error('Market service failed to start', { code: pe.code, error: pe.message });
+      if (this.heatmapTimer) {
+        clearInterval(this.heatmapTimer);
+        this.heatmapTimer = undefined;
+      }
       this.emit({ type: 'error', message: pe.message });
       throw pe;
     }
@@ -260,8 +483,22 @@ export class MarketService {
       this.profileBoundaryTimer = undefined;
     }
     this.profileBuffer = null;
+    if (this.heatmapTimer) {
+      clearInterval(this.heatmapTimer);
+      this.heatmapTimer = undefined;
+    }
+    try {
+      this.flushHeatmap();
+    } catch {
+      // A final flush must never block shutdown.
+    }
     this.unsubscribeProvider();
     await this.provider.stop();
+    try {
+      this.heatmapStore?.close();
+    } catch {
+      // Best-effort history finalization.
+    }
   }
 
   private handleProviderEvent(event: ProviderEvent): void {
@@ -273,6 +510,7 @@ export class MarketService {
     }
     if (event.type === 'instrument') {
       this.state.setInstrument(event.instrument);
+      this.configureHeatmapInstrument(event.instrument);
       this.emit({ type: 'instrument', instrument: event.instrument });
       return;
     }

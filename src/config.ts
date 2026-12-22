@@ -42,6 +42,11 @@ export interface AppConfig {
   maxBars: number;
   /** Enable Rithmic Depth-by-Order (MBO) when the account is entitled. */
   mboEnabled?: boolean;
+  /** Persist compact heatmap buckets under data/heatmap (default true in loadConfig). */
+  heatmapPersist?: boolean;
+  heatmapDir?: string;
+  heatmapRetentionHours?: number;
+  heatmapMaxBytes?: number;
   rprotocol?: RProtocolConfig;
   plugin?: PluginConfig;
 }
@@ -115,6 +120,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error(`MBO_ENABLED must be true or false (received ${JSON.stringify(env.MBO_ENABLED)})`);
   }
 
+  const heatmapPersistRaw = env.HEATMAP_PERSIST?.trim().toLowerCase();
+  let heatmapPersist = true;
+  if (heatmapPersistRaw === 'false' || heatmapPersistRaw === '0' || heatmapPersistRaw === 'no' || heatmapPersistRaw === 'off') {
+    heatmapPersist = false;
+  } else if (
+    heatmapPersistRaw &&
+    heatmapPersistRaw !== 'true' &&
+    heatmapPersistRaw !== '1' &&
+    heatmapPersistRaw !== 'yes' &&
+    heatmapPersistRaw !== 'on'
+  ) {
+    throw new Error(`HEATMAP_PERSIST must be true or false (received ${JSON.stringify(env.HEATMAP_PERSIST)})`);
+  }
+  const heatmapDir = resolveProjectPath(env.HEATMAP_DIR?.trim() || path.join('data', 'heatmap'));
+  const heatmapRetentionHours = parseNumber(env.HEATMAP_RETENTION_HOURS, 'HEATMAP_RETENTION_HOURS', 48, 1, 24 * 30);
+  const heatmapMaxBytes = parseInteger(env.HEATMAP_MAX_BYTES, 'HEATMAP_MAX_BYTES', 1024 * 1024 * 1024, 1024 * 1024, 1024 * 1024 * 1024 * 1024);
+
   const config: AppConfig = {
     host,
     port,
@@ -126,6 +148,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     topBookLevels,
     maxBars,
     mboEnabled,
+    heatmapPersist,
+    heatmapDir,
+    heatmapRetentionHours,
+    heatmapMaxBytes,
   };
 
   if (provider === 'rprotocol') {

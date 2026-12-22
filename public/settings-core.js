@@ -1,7 +1,7 @@
 // Pure settings schema, defaults and validation shared by the UI and Node tests.
 
 export const SETTINGS_STORAGE_KEY = 'rithmic-chart-settings-v1';
-export const SETTINGS_VERSION = 2;
+export const SETTINGS_VERSION = 3;
 
 export const DEFAULT_SETTINGS = {
   version: SETTINGS_VERSION,
@@ -53,6 +53,27 @@ export const DEFAULT_SETTINGS = {
     showOR: true,
     orMinutes: 1,
   },
+  heatmap: {
+    depthTicks: 40,
+    brightness: 100,
+    scaleMode: 'auto',
+    scaleContracts: 500,
+    showBubbles: true,
+    bubbleWindowMs: 1000,
+    bubbleMinContracts: 10,
+    showStops: true,
+    stopMinContracts: 25,
+    stopMaxContracts: 0,
+    stopRejectedOnly: false,
+    stopBurstMs: 1000,
+    stopLookbackSec: 60,
+    stopMinTicks: 2,
+    showIcebergs: true,
+    icebergMinCycles: 3,
+    icebergMinAbsorbed: 50,
+    icebergMaxDistanceTicks: 2,
+    historyMinutes: 15,
+  },
 };
 
 function intIn(value, fallback, min, max) {
@@ -81,8 +102,10 @@ export function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' ? raw : {};
   const fpIn = input.footprint && typeof input.footprint === 'object' ? input.footprint : {};
   const tpoIn = input.tpo && typeof input.tpo === 'object' ? input.tpo : {};
+  const hmIn = input.heatmap && typeof input.heatmap === 'object' ? input.heatmap : {};
   const fp = DEFAULT_SETTINGS.footprint;
   const tpo = DEFAULT_SETTINGS.tpo;
+  const hm = DEFAULT_SETTINGS.heatmap;
   const rotationTicks = intIn(fpIn.rotationTicks, fp.rotationTicks, 1, 200);
   const rotationMode = oneOf(fpIn.rotationMode, fp.rotationMode, ['confirmed', 'fast']);
   const rawMinLegTicks = intIn(fpIn.minLegTicks, fp.minLegTicks, 1, 400);
@@ -137,6 +160,27 @@ export function normalizeSettings(raw) {
       showOR: bool(tpoIn.showOR, tpo.showOR),
       orMinutes: intIn(tpoIn.orMinutes, tpo.orMinutes, 1, 120),
     },
+    heatmap: {
+      depthTicks: intIn(hmIn.depthTicks, hm.depthTicks, 10, 80),
+      brightness: intIn(hmIn.brightness, hm.brightness, 25, 200),
+      scaleMode: oneOf(hmIn.scaleMode, hm.scaleMode, ['auto', 'fixed']),
+      scaleContracts: intIn(hmIn.scaleContracts, hm.scaleContracts, 1, 10_000_000),
+      showBubbles: bool(hmIn.showBubbles, hm.showBubbles),
+      bubbleWindowMs: oneOf(Number(hmIn.bubbleWindowMs), hm.bubbleWindowMs, [250, 500, 1000, 2000, 5000]),
+      bubbleMinContracts: intIn(hmIn.bubbleMinContracts, hm.bubbleMinContracts, 1, 1_000_000),
+      showStops: bool(hmIn.showStops, hm.showStops),
+      stopMinContracts: intIn(hmIn.stopMinContracts, hm.stopMinContracts, 1, 1_000_000),
+      stopMaxContracts: intIn(hmIn.stopMaxContracts, hm.stopMaxContracts, 0, 100_000_000),
+      stopRejectedOnly: bool(hmIn.stopRejectedOnly, hm.stopRejectedOnly),
+      stopBurstMs: intIn(hmIn.stopBurstMs, hm.stopBurstMs, 250, 10_000),
+      stopLookbackSec: intIn(hmIn.stopLookbackSec, hm.stopLookbackSec, 1, 3600),
+      stopMinTicks: intIn(hmIn.stopMinTicks, hm.stopMinTicks, 1, 200),
+      showIcebergs: bool(hmIn.showIcebergs, hm.showIcebergs),
+      icebergMinCycles: intIn(hmIn.icebergMinCycles, hm.icebergMinCycles, 1, 100),
+      icebergMinAbsorbed: intIn(hmIn.icebergMinAbsorbed, hm.icebergMinAbsorbed, 1, 10_000_000),
+      icebergMaxDistanceTicks: intIn(hmIn.icebergMaxDistanceTicks, hm.icebergMaxDistanceTicks, 0, 50),
+      historyMinutes: intIn(hmIn.historyMinutes, hm.historyMinutes, 1, 30),
+    },
   };
 }
 
@@ -147,9 +191,10 @@ export function loadSettings(storage) {
     if (!raw) return normalizeSettings(null);
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return normalizeSettings(null);
-    if (parsed.version === undefined || Number(parsed.version) < SETTINGS_VERSION) {
+    if (parsed.version === undefined || Number(parsed.version) < 2) {
       // Migrate legacy defaults that made TPO unreadable (6 sessions at 1 tick
-      // per row). Keep any non-default footprint/TPO choices.
+      // per row). Keep any non-default footprint/TPO choices. Version 2+
+      // settings (including the v3 heatmap addition) normalize directly.
       const tpo =
         parsed.tpo && typeof parsed.tpo === 'object' ? { ...parsed.tpo } : {};
       if (tpo.maxSessions === undefined || Number(tpo.maxSessions) === 6) tpo.maxSessions = 2;

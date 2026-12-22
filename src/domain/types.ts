@@ -290,6 +290,22 @@ export interface MboOrderEvent {
   orderId: string;
 }
 
+/**
+ * Normalized order-flow signal emitted by MboBookEngine for downstream
+ * analytics (heatmap replenishment cycles). Deltas are signed for pulled size
+ * because a later trade print can reclassify a previous pull as consumed.
+ */
+export interface MboFlowSignal {
+  timeMs: number;
+  side: MboSide;
+  price: number;
+  consumedDelta?: number;
+  pulledDelta?: number;
+  addedDelta?: number;
+  refill?: boolean;
+  eventType?: 'add' | 'change' | 'consume' | 'pull' | 'refill' | 'reclassify';
+}
+
 export interface MboStatus {
   state: MboBookState;
   symbol?: string;

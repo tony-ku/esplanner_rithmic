@@ -15,7 +15,17 @@ import {
 import { loadSettings, normalizeSettings, saveSettings, DEFAULT_SETTINGS } from './settings-core.js';
 import { FootprintChart } from './footprint-chart.js';
 import { TpoChart } from './tpo-chart.js';
+import { HeatmapChart } from './heatmap-chart.js';
 import { buildTpoProfiles } from './tpo-core.js';
+import {
+  HEATMAP_FINE_LIVE_MS,
+  HEATMAP_FINE_TARGET_MS,
+  HEATMAP_MAX_VIEW_MS,
+  HEATMAP_MID_LIVE_MS,
+  HEATMAP_MID_TARGET_MS,
+  aggregateHeatmapBuckets,
+  planHeatmapHistoryRequest,
+} from './heatmap-core.js';
 import {
   buildMboActivityIndex,
   describeMboLevelActivity,
@@ -29,6 +39,15 @@ const els = {
   lwChart: document.getElementById('lw-chart'),
   footprintCanvas: document.getElementById('footprint-canvas'),
   tpoCanvas: document.getElementById('tpo-canvas'),
+  heatmapCanvas: document.getElementById('heatmap-canvas'),
+  heatmapControls: document.getElementById('heatmap-controls'),
+  heatmapBrightness: document.getElementById('heatmap-brightness'),
+  heatmapBrightnessValue: document.getElementById('heatmap-brightness-value'),
+  heatmapLive: document.getElementById('heatmap-live'),
+  heatmapPriceIn: document.getElementById('heatmap-price-in'),
+  heatmapPriceOut: document.getElementById('heatmap-price-out'),
+  heatmapTimeIn: document.getElementById('heatmap-time-in'),
+  heatmapTimeOut: document.getElementById('heatmap-time-out'),
   modeSelect: document.getElementById('chart-mode-select'),
   modeStatus: document.getElementById('mode-status'),
   settingsToggle: document.getElementById('settings-toggle'),
@@ -124,6 +143,21 @@ const state = {
     requestId: 0,
     renderTimer: 0,
   },
+  heatmap: {
+    bucketsByTime: new Map(),
+    status: null,
+    loading: false,
+    error: null,
+    requestId: 0,
+    wsSnapshotReceived: false,
+    loadFallbackTimer: 0,
+    historyLoading: false,
+    historyRequestId: 0,
+    hasMore: false,
+    instrumentKey: null,
+    historyErrorShown: false,
+    lastCompactionNewestEndMs: 0,
+  },
   mbo: {
     open: false,
     snapshot: null,
@@ -135,6 +169,7 @@ const state = {
 let chart;
 let footprintRenderer;
 let tpoRenderer;
+let heatmapRenderer;
 let modeRenderRaf = 0;
 let candleSeries;
 let volumeSeries;
@@ -256,6 +291,15 @@ function applyInstrument() {
     });
   }
   if (state.mode === 'tpo') scheduleTpoRecompute();
+  if (state.mode === 'heatmap' && heatmapRenderer) {
+    heatmapRenderer.setData({
+      buckets: [...state.heatmap.bucketsByTime.values()],
+      instrument: state.instrument,
+      settings: state.settings,
+      status: state.heatmap.status,
+      preserveView: true,
+    });
+  }
 }
 
 function applyBarPeriodNote() {
@@ -271,6 +315,11 @@ function applyBarPeriodNote() {
     if (fp.showStopRuns !== false) marks.push('STOPS');
     const formationLabel = fp.rotationMode === 'fast' ? 'fast rotation' : 'confirmed swing';
     els.chartNote.textContent = `Rotation ${fp.rotationTicks}t (${formationLabel}) · ${fp.source === 'rithmic' ? 'Rithmic bid/ask' : 'Tick rule'}${marks.length ? ` · ${marks.join(' · ')}` : ''}`;
+  } else if (state.mode === 'heatmap') {
+    const hm = state.settings.heatmap;
+    const latest = [...state.heatmap.bucketsByTime.values()].sort((a, b) => a.timeMs - b.timeMs).pop();
+    const feedLabel = latest?.source === 'l2' ? 'L2 fallback' : 'MBO liquidity';
+    els.chartNote.textContent = `Heatmap · ${feedLabel} · ±${hm.depthTicks}t`;
   } else {
     const tpo = state.settings.tpo;
     els.chartNote.textContent = `TPO · ${tpo.bracketMinutes}m · ${tpo.letterTicks}t/row`;
@@ -416,6 +465,32 @@ function updateOverlays() {
     updateModeStatus();
     return;
   }
+  if (state.mode === 'heatmap') {
+    const loading = state.heatmap.loading;
+    const error = state.heatmap.error;
+    const hasBuckets = state.heatmap.bucketsByTime.size > 0;
+    const showEmpty = loading || error || !hasBuckets;
+    els.chartEmpty.hidden = !showEmpty;
+    if (showEmpty) {
+      if (els.chartEmptyTitle) {
+        els.chartEmptyTitle.textContent = loading
+          ? 'Loading liquidity heatmap…'
+          : error
+            ? 'Heatmap unavailable'
+            : 'Waiting for liquidity data…';
+      }
+      const mboState = state.heatmap.status?.mbo?.state ?? state.mbo.status?.state;
+      els.chartEmptySub.textContent =
+        error ||
+        (loading
+          ? 'Loading recorded order-book history and subscribing to live liquidity'
+          : mboState === 'unavailable'
+            ? 'MBO is unavailable and no aggregated L2 book is synced yet'
+            : 'Waiting for a synced MBO or L2 order book');
+    }
+    updateModeStatus();
+    return;
+  }
   const hasBars = state.sortedTimes.length > 0;
   els.chartEmpty.hidden = hasBars;
   if (!hasBars) {
@@ -477,6 +552,42 @@ function updateModeStatus() {
     } else {
       els.modeStatus.textContent = '';
     }
+    return;
+  }
+  if (state.mode === 'heatmap') {
+    if (state.heatmap.loading) {
+      els.modeStatus.textContent = 'Loading heatmap history…';
+      return;
+    }
+    if (state.heatmap.error) {
+      els.modeStatus.textContent = `Error: ${state.heatmap.error}`;
+      return;
+    }
+    if (!state.heatmap.bucketsByTime.size) {
+      els.modeStatus.textContent = '';
+      els.modeStatus.title = '';
+      return;
+    }
+    const buckets = [...state.heatmap.bucketsByTime.values()].sort((a, b) => a.timeMs - b.timeMs);
+    const oldest = buckets[0];
+    const newest = buckets[buckets.length - 1];
+    const source = newest?.source === 'l2' ? 'L2 fallback' : 'MBO';
+    const parts = [source];
+    if (newest) {
+      const start = formatCT(oldest.timeMs / 1000, true);
+      const end = formatCT((newest.timeMs + (newest.durationMs || 250)) / 1000, true);
+      parts.push(`${start}–${end} CT`);
+      parts.push(`${buckets.length} cols`);
+    }
+    const persistence = state.heatmap.status?.persistence;
+    if (persistence?.enabled) parts.push(`history ${Number(persistence.totalBytes || 0) > 0 ? 'persisted' : 'on'}`);
+    if (state.heatmap.historyLoading) parts.push('loading older…');
+    const mboState = state.heatmap.status?.mbo?.state ?? state.mbo.status?.state;
+    if (mboState && mboState !== 'synced') parts.push(`MBO ${mboState}`);
+    if (source === 'L2 fallback') parts.push('inferred markers off');
+    els.modeStatus.textContent = parts.join(' · ');
+    els.modeStatus.title =
+      'Heatmap history is recorded locally from live MBO/L2 data; Rithmic does not provide historical order-book replay.';
     return;
   }
   els.modeStatus.textContent = '';
@@ -1043,6 +1154,7 @@ function scheduleModeRender() {
     modeRenderRaf = 0;
     if (state.mode === 'footprint' && footprintRenderer) footprintRenderer.render();
     else if (state.mode === 'tpo' && tpoRenderer) tpoRenderer.render();
+    else if (state.mode === 'heatmap' && heatmapRenderer) heatmapRenderer.render();
   });
 }
 
@@ -1271,6 +1383,386 @@ function scheduleTpoRecompute() {
   }, 60);
 }
 
+// ---------- Heatmap mode ----------
+
+function heatmapHistoryMs() {
+  const minutes = Number(state.settings.heatmap.historyMinutes) || 15;
+  return Math.max(1, Math.min(30, Math.round(minutes))) * 60_000;
+}
+
+function sortedHeatmapBuckets() {
+  return [...state.heatmap.bucketsByTime.values()].sort((a, b) => a.timeMs - b.timeMs);
+}
+
+/**
+ * Bound the browser's live buffer so a chart left open for hours does not
+ * accumulate every 250 ms bucket forever. Pruning only happens in follow mode;
+ * paused history browsing keeps its loaded pages. Dropped buckets remain in
+ * server memory/disk and can be paged back with heatmap-history.
+ */
+function pruneHeatmapClientWindow() {
+  if (!heatmapRenderer?.followLive) return false;
+  const map = state.heatmap.bucketsByTime;
+  if (map.size === 0) return false;
+  let newestEndMs = 0;
+  for (const bucket of map.values()) {
+    const end = Number(bucket.timeMs) + (Number(bucket.durationMs) > 0 ? Number(bucket.durationMs) : 250);
+    if (end > newestEndMs) newestEndMs = end;
+  }
+  // Keep enough data for the current zoomed-out view plus one history-page
+  // margin so live updates do not prune history that is still on screen or
+  // force older-history page requests every few seconds.
+  const viewDurationMs = Number(heatmapRenderer.getViewDurationMs?.()) || 0;
+  const marginMs = Math.max(15 * 60_000, heatmapHistoryMs());
+  const windowMs = Math.min(
+    HEATMAP_MAX_VIEW_MS + marginMs,
+    Math.max(heatmapHistoryMs(), 10 * 60_000, viewDurationMs + marginMs),
+  );
+  const cutoff = newestEndMs - windowMs;
+  let pruned = false;
+  for (const [timeMs, bucket] of map) {
+    const end = Number(bucket.timeMs) + (Number(bucket.durationMs) > 0 ? Number(bucket.durationMs) : 250);
+    if (end <= cutoff) {
+      map.delete(timeMs);
+      pruned = true;
+    }
+  }
+  if (pruned) {
+    state.heatmap.hasMore = true;
+    heatmapRenderer.setHasMore(true);
+  }
+  return pruned;
+}
+
+/**
+ * Compact a tier of live 250 ms / 1 s columns into wider columns (e.g. 1 s or
+ * 5 s) once they age out. Only complete, aligned, collision-free windows are
+ * replaced so nearby recorded snapshot/history columns are never overwritten.
+ */
+function compactHeatmapLiveTier(map, targetMs, cutoffMs) {
+  const groups = new Map();
+  for (const [timeMs, bucket] of map) {
+    if (bucket?._live !== true) continue;
+    const duration = Number(bucket.durationMs) > 0 ? Number(bucket.durationMs) : 250;
+    if (duration >= targetMs) continue;
+    if (timeMs + duration > cutoffMs) continue;
+    const aligned = Math.floor(timeMs / targetMs) * targetMs;
+    const list = groups.get(aligned) ?? [];
+    list.push({ timeMs, bucket, duration });
+    groups.set(aligned, list);
+  }
+  let changed = false;
+  for (const [aligned, items] of groups) {
+    items.sort((a, b) => a.timeMs - b.timeMs);
+    let cursor = aligned;
+    let contiguous = true;
+    for (const item of items) {
+      if (Math.abs(item.timeMs - cursor) > 1) {
+        contiguous = false;
+        break;
+      }
+      cursor += item.duration;
+    }
+    if (!contiguous || Math.abs(cursor - (aligned + targetMs)) > 1) continue;
+    const existing = map.get(aligned);
+    if (existing && !items.some((item) => item.bucket === existing)) continue;
+    const source = items.map((item) => item.bucket);
+    for (const item of items) map.delete(item.timeMs);
+    for (const bucket of aggregateHeatmapBuckets(source, targetMs)) {
+      map.set(bucket.timeMs, bucket);
+    }
+    changed = true;
+  }
+  return changed;
+}
+
+function compactHeatmapClientLiveBuckets() {
+  if (!heatmapRenderer?.followLive) return false;
+  const map = state.heatmap.bucketsByTime;
+  if (map.size === 0) return false;
+  let newestEndMs = 0;
+  for (const bucket of map.values()) {
+    const end = Number(bucket.timeMs) + (Number(bucket.durationMs) > 0 ? Number(bucket.durationMs) : 250);
+    if (end > newestEndMs) newestEndMs = end;
+  }
+  if (
+    state.heatmap.lastCompactionNewestEndMs > 0 &&
+    newestEndMs - state.heatmap.lastCompactionNewestEndMs < 5000
+  ) {
+    return false;
+  }
+  state.heatmap.lastCompactionNewestEndMs = newestEndMs;
+  let changed = false;
+  if (compactHeatmapLiveTier(map, HEATMAP_MID_TARGET_MS, newestEndMs - HEATMAP_MID_LIVE_MS)) changed = true;
+  if (compactHeatmapLiveTier(map, HEATMAP_FINE_TARGET_MS, newestEndMs - HEATMAP_FINE_LIVE_MS)) changed = true;
+  return changed;
+}
+
+function heatmapRendererStatus(extra = {}) {
+  return {
+    ...(state.heatmap.status ?? {}),
+    loading: state.heatmap.loading,
+    error: state.heatmap.error,
+    mbo: state.mbo.status ?? state.heatmap.status?.mbo ?? null,
+    ...extra,
+  };
+}
+
+function syncHeatmapControls({ followLive } = {}) {
+  const hm = state.settings.heatmap;
+  if (els.heatmapBrightness) {
+    const brightness = Math.max(25, Math.min(200, Number(hm.brightness) || 100));
+    els.heatmapBrightness.value = String(brightness);
+    if (els.heatmapBrightnessValue) els.heatmapBrightnessValue.textContent = `${brightness}%`;
+  }
+  if (els.heatmapLive) {
+    const live = followLive ?? heatmapRenderer?.followLive ?? true;
+    els.heatmapLive.classList.toggle('heatmap-live-off', !live);
+    els.heatmapLive.textContent = live ? 'Live' : 'Go Live';
+    els.heatmapLive.title = live ? 'Following the latest liquidity' : 'Jump to the latest liquidity';
+  }
+}
+
+function updateHeatmapRendererData({ preserveView = false } = {}) {
+  if (!heatmapRenderer) return;
+  heatmapRenderer.setHasMore(state.heatmap.hasMore);
+  heatmapRenderer.setHistoryLoading(state.heatmap.historyLoading);
+  heatmapRenderer.setData({
+    buckets: sortedHeatmapBuckets(),
+    instrument: state.instrument,
+    settings: state.settings,
+    status: heatmapRendererStatus(),
+    preserveView,
+  });
+  syncHeatmapControls();
+}
+
+function applyHeatmapResult(data, { replace = false, preserveView = false } = {}) {
+  if (!data || typeof data !== 'object') return;
+  const incoming = Array.isArray(data.buckets) ? data.buckets : [];
+  if (replace) state.heatmap.bucketsByTime.clear();
+  for (const bucket of incoming) {
+    if (bucket && Number.isFinite(Number(bucket.timeMs))) {
+      state.heatmap.bucketsByTime.set(Number(bucket.timeMs), bucket);
+    }
+  }
+  state.heatmap.status = {
+    ...(state.heatmap.status ?? {}),
+    source: data.source ?? state.heatmap.status?.source ?? null,
+    coverage: data.coverage ?? state.heatmap.status?.coverage ?? null,
+    persistence: data.persistence ?? state.heatmap.status?.persistence ?? null,
+    bucketMs: data.bucketMs ?? state.heatmap.status?.bucketMs ?? null,
+    historyMs: data.historyMs ?? state.heatmap.status?.historyMs ?? null,
+    serverTime: data.serverTime ?? state.heatmap.status?.serverTime ?? null,
+    ...(data.mbo ? { mbo: data.mbo } : {}),
+  };
+  if (data.mbo) state.mbo.status = data.mbo;
+  state.heatmap.hasMore = data.hasMore === true;
+  state.heatmap.loading = false;
+  state.heatmap.error = data.error ? String(data.error) : null;
+  updateHeatmapRendererData({ preserveView: preserveView && state.heatmap.bucketsByTime.size > 0 });
+  updateOverlays();
+  applyBarPeriodNote();
+}
+
+async function fetchHeatmapRest(token, { replace = false, preserveView = false } = {}) {
+  try {
+    const response = await fetch(`/api/heatmap?historyMs=${encodeURIComponent(heatmapHistoryMs())}`, { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (token !== state.heatmap.requestId) return;
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    applyHeatmapResult(data, { replace, preserveView });
+  } catch (error) {
+    if (token !== state.heatmap.requestId) return;
+    state.heatmap.loading = false;
+    state.heatmap.error = error instanceof Error ? error.message : String(error);
+    updateHeatmapRendererData({ preserveView: true });
+    updateOverlays();
+  }
+}
+
+async function loadHeatmapData({ preserveView = false, silent = false } = {}) {
+  if (!heatmapRenderer) return;
+  if (!state.instrument) {
+    state.heatmap.loading = true;
+    updateOverlays();
+    return;
+  }
+  const token = ++state.heatmap.requestId;
+  if (state.heatmap.loadFallbackTimer) {
+    clearTimeout(state.heatmap.loadFallbackTimer);
+    state.heatmap.loadFallbackTimer = 0;
+  }
+  ++state.heatmap.historyRequestId;
+  state.heatmap.historyLoading = false;
+  state.heatmap.loading = !silent || state.heatmap.bucketsByTime.size === 0;
+  state.heatmap.error = null;
+  state.heatmap.wsSnapshotReceived = false;
+  const key = instrumentKeyFor(state.instrument);
+  const instrumentChanged = state.heatmap.instrumentKey !== key;
+  if (!preserveView || instrumentChanged) {
+    state.heatmap.bucketsByTime.clear();
+    state.heatmap.hasMore = false;
+    state.heatmap.status = null;
+    state.heatmap.instrumentKey = key;
+    state.heatmap.lastCompactionNewestEndMs = 0;
+  }
+  if (!preserveView) {
+    heatmapRenderer.setHasMore(false);
+    heatmapRenderer.setHistoryLoading(false);
+    heatmapRenderer.setData({
+      buckets: [],
+      instrument: state.instrument,
+      settings: state.settings,
+      status: heatmapRendererStatus(),
+      preserveView: false,
+    });
+    syncHeatmapControls();
+  }
+  updateOverlays();
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    sendWs({ type: 'heatmap-subscribe', historyMs: heatmapHistoryMs() });
+    state.heatmap.loadFallbackTimer = window.setTimeout(() => {
+      state.heatmap.loadFallbackTimer = 0;
+      if (token !== state.heatmap.requestId || state.heatmap.wsSnapshotReceived) return;
+      void fetchHeatmapRest(token, {
+        replace: state.heatmap.bucketsByTime.size === 0,
+        preserveView: state.heatmap.bucketsByTime.size > 0,
+      });
+    }, 1200);
+  } else {
+    await fetchHeatmapRest(token, { replace: true, preserveView: false });
+  }
+}
+
+function applyHeatmapHistoryResult(message) {
+  state.heatmap.historyLoading = false;
+  const incoming = Array.isArray(message?.buckets) ? message.buckets : [];
+  for (const bucket of incoming) {
+    if (bucket && Number.isFinite(Number(bucket.timeMs))) {
+      state.heatmap.bucketsByTime.set(Number(bucket.timeMs), bucket);
+    }
+  }
+  state.heatmap.hasMore = message?.hasMore === true;
+  if (message?.error) {
+    state.heatmap.hasMore = false;
+    state.heatmap.historyErrorShown = true;
+  }
+  if (incoming.length > 0 && message?.persistence) {
+    state.heatmap.status = { ...(state.heatmap.status ?? {}), persistence: message.persistence };
+  }
+  if (message?.mbo) state.mbo.status = message.mbo;
+  if (!heatmapRenderer) return;
+  heatmapRenderer.setHistoryLoading(false);
+  heatmapRenderer.setHasMore(state.heatmap.hasMore);
+  if (incoming.length > 0) {
+    heatmapRenderer.upsertBuckets(incoming, { preserveView: true });
+  } else {
+    if (message?.hasMore !== true && heatmapRenderer) heatmapRenderer.lastHistoryRequestedFor = null;
+    heatmapRenderer.render();
+  }
+  updateModeStatus();
+}
+
+function requestHeatmapHistory(beforeMs) {
+  if (state.mode !== 'heatmap' || state.heatmap.historyLoading || !state.heatmap.hasMore) return;
+  const before = Number(beforeMs);
+  if (!Number.isFinite(before) || before <= 0) return;
+  state.heatmap.historyLoading = true;
+  if (heatmapRenderer) heatmapRenderer.setHistoryLoading(true);
+  updateModeStatus();
+  // Size the older-history page to cover blank space revealed by horizontal
+  // zoom-out, using coarser server columns for wide spans.
+  const view = heatmapRenderer?.getViewState?.() ?? {};
+  const neededMs = Number.isFinite(Number(view.viewStart)) ? Math.max(0, before - Number(view.viewStart)) : 0;
+  const { limitMs, targetMs } = planHeatmapHistoryRequest({
+    neededMs,
+    historyMs: heatmapHistoryMs(),
+    maxViewMs: HEATMAP_MAX_VIEW_MS,
+  });
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    sendWs({ type: 'heatmap-history', beforeMs: before, limitMs, targetMs });
+    return;
+  }
+  const token = ++state.heatmap.historyRequestId;
+  fetch(
+    `/api/heatmap?beforeMs=${encodeURIComponent(before)}&limitMs=${encodeURIComponent(limitMs)}&targetMs=${encodeURIComponent(targetMs)}`,
+    { cache: 'no-store' },
+  )
+    .then(async (response) => {
+      const data = await response.json().catch(() => ({}));
+      if (token !== state.heatmap.historyRequestId || state.mode !== 'heatmap') return;
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      applyHeatmapHistoryResult(data);
+    })
+    .catch(() => {
+      if (token !== state.heatmap.historyRequestId || state.mode !== 'heatmap') return;
+      state.heatmap.historyLoading = false;
+      state.heatmap.hasMore = false;
+      if (heatmapRenderer) {
+        heatmapRenderer.setHistoryLoading(false);
+        heatmapRenderer.setHasMore(false);
+        heatmapRenderer.lastHistoryRequestedFor = null;
+      }
+      updateModeStatus();
+    });
+}
+
+function handleHeatmapSnapshot(message) {
+  if (state.mode !== 'heatmap' || !heatmapRenderer) return;
+  if (Number.isFinite(Number(message.historyMs)) && Number(message.historyMs) !== heatmapHistoryMs()) {
+    return;
+  }
+  if (state.heatmap.loadFallbackTimer) {
+    clearTimeout(state.heatmap.loadFallbackTimer);
+    state.heatmap.loadFallbackTimer = 0;
+  }
+  state.heatmap.wsSnapshotReceived = true;
+  const hadData = state.heatmap.bucketsByTime.size > 0;
+  applyHeatmapResult(message, { replace: false, preserveView: hadData });
+}
+
+function handleHeatmapUpdate(message) {
+  if (state.mode !== 'heatmap' || !heatmapRenderer) return;
+  const incoming = Array.isArray(message?.buckets) ? message.buckets : [];
+  if (incoming.length === 0) return;
+  const wasEmpty = state.heatmap.bucketsByTime.size === 0;
+  for (const bucket of incoming) {
+    if (bucket && Number.isFinite(Number(bucket.timeMs))) {
+      // Mark live columns so follow-mode compaction only coarsens live data,
+      // never recorded history loaded from the server.
+      state.heatmap.bucketsByTime.set(Number(bucket.timeMs), { ...bucket, _live: true });
+    }
+  }
+  const latest = incoming[incoming.length - 1];
+  if (state.heatmap.status && latest?.source) state.heatmap.status.source = latest.source;
+  const compacted = compactHeatmapClientLiveBuckets();
+  const pruned = pruneHeatmapClientWindow();
+  if (compacted || pruned) {
+    // Buckets were merged/removed in the client buffer, so replace (rather
+    // than upsert) the renderer's data while preserving the follow view.
+    heatmapRenderer.setData({
+      buckets: sortedHeatmapBuckets(),
+      instrument: state.instrument,
+      settings: state.settings,
+      status: heatmapRendererStatus(),
+      preserveView: true,
+    });
+    syncHeatmapControls();
+  } else {
+    heatmapRenderer.upsertBuckets(incoming, { preserveView: true });
+  }
+  if (wasEmpty) updateOverlays();
+  else updateModeStatus();
+  applyBarPeriodNote();
+}
+
+function updateHeatmapLivePrice() {
+  if (!heatmapRenderer) return;
+  const view = currentQuoteView();
+  heatmapRenderer.setLivePrice(view.lastPrice ?? state.lastTrade?.price ?? null, state.lastTrade?.eventTimeMs ?? null);
+}
+
 function restoreCandleChart() {
   const candles = state.sortedTimes.map((time) => barToCandle(state.barsByTime.get(time)));
   const volumes = state.sortedTimes.map((time) => barToVolume(state.barsByTime.get(time)));
@@ -1285,21 +1777,32 @@ function restoreCandleChart() {
 }
 
 function setMode(nextMode) {
-  const mode = ['candle', 'footprint', 'tpo'].includes(nextMode) ? nextMode : 'candle';
+  const mode = ['candle', 'footprint', 'tpo', 'heatmap'].includes(nextMode) ? nextMode : 'candle';
   const previous = state.mode;
+  if (previous === 'heatmap' && mode !== 'heatmap') {
+    sendWs({ type: 'heatmap-unsubscribe' });
+    if (state.heatmap.loadFallbackTimer) {
+      clearTimeout(state.heatmap.loadFallbackTimer);
+      state.heatmap.loadFallbackTimer = 0;
+    }
+    ++state.heatmap.requestId;
+    state.heatmap.loading = false;
+    state.heatmap.historyLoading = false;
+  }
   state.mode = mode;
   try {
     window.localStorage.setItem(MODE_STORAGE_KEY, mode);
   } catch {
     // ignore storage errors
   }
-  els.chart.classList.remove('chart-mode-candle', 'chart-mode-footprint', 'chart-mode-tpo');
+  els.chart.classList.remove('chart-mode-candle', 'chart-mode-footprint', 'chart-mode-tpo', 'chart-mode-heatmap');
   els.chart.classList.add(`chart-mode-${mode}`);
   if (els.modeSelect) els.modeSelect.value = mode;
   els.tooltip.hidden = true;
   els.tooltip.textContent = '';
   applyBarPeriodNote();
   renderSettingsUI();
+  syncHeatmapControls();
   if (mode === 'candle') {
     if (previous !== 'candle') restoreCandleChart();
     else updateOverlays();
@@ -1311,22 +1814,30 @@ function setMode(nextMode) {
   }
   if (mode === 'tpo') {
     loadTpoData();
+    return;
+  }
+  if (mode === 'heatmap') {
+    loadHeatmapData({ preserveView: false });
+    updateOverlays();
   }
 }
 
 function applyStatePayload(payload) {
   if (!payload || typeof payload !== 'object') return;
+  let instrumentChanged = false;
   if (payload.instrument) {
     const key = instrumentKeyFor(payload.instrument);
     if (key !== state.instrumentKey) {
       state.instrument = payload.instrument;
       state.instrumentKey = key;
+      instrumentChanged = true;
       applyInstrument();
     }
   }
   state.lastTrade = payload.lastTrade || null;
   state.quote = payload.quote || null;
   state.providerStatus = payload.status || null;
+  const previousMboState = state.mbo.status?.state;
   if (payload.mbo) state.mbo.status = payload.mbo;
   state.valueArea = payload.valueArea || null;
   state.valueAreaLevels = Array.isArray(payload.valueAreaLevels) ? payload.valueAreaLevels : [];
@@ -1352,6 +1863,15 @@ function applyStatePayload(payload) {
   updatePriceLine();
   applyValueArea();
   updateTpoLivePrice();
+  updateHeatmapLivePrice();
+  if (state.mode === 'heatmap' && heatmapRenderer) {
+    if (previousMboState !== state.mbo.status?.state) {
+      heatmapRenderer.setStatus(heatmapRendererStatus());
+    }
+    if (instrumentChanged) {
+      loadHeatmapData({ preserveView: false });
+    }
+  }
   renderQuoteAndStatus();
 }
 
@@ -1390,6 +1910,7 @@ function handleSnapshot(snapshot) {
   renderQuoteAndStatus();
   if (state.mode === 'footprint') loadFootprintData();
   else if (state.mode === 'tpo') loadTpoData();
+  else if (state.mode === 'heatmap' && instrumentChanged) loadHeatmapData({ preserveView: false });
 }
 
 function handleMessage(raw) {
@@ -1453,6 +1974,39 @@ function handleMessage(raw) {
   }
   if (message.type === 'minutes-reset') {
     if (state.mode === 'tpo') loadTpoData();
+    return;
+  }
+  if (message.type === 'heatmap-snapshot') {
+    handleHeatmapSnapshot(message);
+    return;
+  }
+  if (message.type === 'heatmap-update') {
+    handleHeatmapUpdate(message);
+    return;
+  }
+  if (message.type === 'heatmap-history') {
+    if (state.mode === 'heatmap') applyHeatmapHistoryResult(message);
+    return;
+  }
+  if (message.type === 'heatmap-reset') {
+    if (state.mode !== 'heatmap' || !heatmapRenderer) return;
+    ++state.heatmap.historyRequestId;
+    state.heatmap.bucketsByTime.clear();
+    state.heatmap.status = null;
+    state.heatmap.loading = true;
+    state.heatmap.error = null;
+    state.heatmap.hasMore = false;
+    state.heatmap.historyLoading = false;
+    heatmapRenderer.setHasMore(false);
+    heatmapRenderer.setHistoryLoading(false);
+    heatmapRenderer.setData({
+      buckets: [],
+      instrument: state.instrument,
+      settings: state.settings,
+      status: heatmapRendererStatus({ loading: true }),
+      preserveView: false,
+    });
+    updateOverlays();
     return;
   }
   if (message.type === 'mbo-snapshot' || message.type === 'mbo') {
@@ -1695,6 +2249,7 @@ function withSetting(path, value) {
   const next = {
     footprint: { ...state.settings.footprint },
     tpo: { ...state.settings.tpo },
+    heatmap: { ...state.settings.heatmap },
   };
   next[group][key] = value;
   return normalizeSettings(next);
@@ -1887,6 +2442,62 @@ function settingsSchemaForMode(mode) {
       },
     ];
   }
+  if (mode === 'heatmap') {
+    return [
+      {
+        title: 'Liquidity heatmap',
+        fields: [
+          { key: 'heatmap.depthTicks', label: 'Liquidity depth each side (ticks, 10–80)', type: 'number', min: 10, max: 80, step: 1 },
+          { key: 'heatmap.brightness', label: 'Liquidity brightness (%)', type: 'number', min: 25, max: 200, step: 5 },
+          { key: 'heatmap.scaleMode', label: 'Color scale', type: 'select', options: [
+            { value: 'auto', label: 'Auto (all loaded data min → 98th percentile)' },
+            { value: 'fixed', label: 'Fixed full-red upper bound' },
+          ] },
+          { key: 'heatmap.scaleContracts', label: 'Fixed full-red contracts (floor = detected min)', type: 'number', min: 1, max: 10000000, step: 1 },
+          { key: 'heatmap.historyMinutes', label: 'Initial history loaded (minutes)', type: 'number', min: 1, max: 30, step: 1 },
+        ],
+        note: 'Colors run dark blue → blue → light blue → yellow → red across the range of detected resting liquidity in ALL currently loaded data and prices — not just the visible price rows — so panning or zooming the price view never shifts colors. The darkest blue is the minimum positive liquidity detected (not zero); zero/absent liquidity stays undrawn background, and hatched intervals mean no recorded book. Auto uses the loaded-data minimum as the floor and the 98th percentile as full red; fixed mode keeps the detected floor and uses the configured upper bound. The vertical window stays sticky and auto-scrolls only when price leaves the visible range. MBO is used when synced; otherwise the aggregated L2 book is shown as a labelled fallback. Rithmic does not backfill order-book history, so history comes from this app’s local recordings.',
+      },
+      {
+        title: 'Trade delta bubbles',
+        fields: [
+          { key: 'heatmap.showBubbles', label: 'Show net-delta bubbles', type: 'checkbox' },
+          { key: 'heatmap.bubbleWindowMs', label: 'Aggregation window', type: 'select', options: [
+            { value: 250, label: '250 ms' },
+            { value: 500, label: '500 ms' },
+            { value: 1000, label: '1 second' },
+            { value: 2000, label: '2 seconds' },
+            { value: 5000, label: '5 seconds' },
+          ] },
+          { key: 'heatmap.bubbleMinContracts', label: 'Minimum |net delta| (N contracts)', type: 'number', min: 1, max: 1000000, step: 1 },
+        ],
+        note: 'Net delta = aggressive buys − aggressive sells at each price in the window. Green bubbles mark net buying ≥ +N, red bubbles mark net selling ≤ −N; radius grows with |net delta|. Rithmic aggressor tags are used when present, otherwise the tick rule.',
+      },
+      {
+        title: 'Stop-sweep estimates (inferred)',
+        fields: [
+          { key: 'heatmap.showStops', label: 'Show stop-like sweeps', type: 'checkbox' },
+          { key: 'heatmap.stopMinContracts', label: 'Minimum cluster contracts', type: 'number', min: 1, max: 1000000, step: 1 },
+          { key: 'heatmap.stopMaxContracts', label: 'Maximum cluster contracts (0 = no max)', type: 'number', min: 0, max: 100000000, step: 1 },
+          { key: 'heatmap.stopRejectedOnly', label: 'Only show rejected sweeps', type: 'checkbox' },
+          { key: 'heatmap.stopBurstMs', label: 'Burst window (ms)', type: 'number', min: 250, max: 10000, step: 50 },
+          { key: 'heatmap.stopLookbackSec', label: 'Prior extreme lookback (seconds)', type: 'number', min: 1, max: 3600, step: 1 },
+          { key: 'heatmap.stopMinTicks', label: 'Minimum ticks beyond prior extreme', type: 'number', min: 1, max: 200, step: 1 },
+        ],
+        note: 'Heuristic: one-sided aggressive bursts that take out a recent micro-extreme across multiple ticks while consuming displayed MBO liquidity with low replenishment. STOP↑ marks suspected short stops above highs; STOP↓ marks suspected long stops below lows. Resting stop orders are not published by Rithmic — these are inferred sweep candidates, not literal stop-order data.',
+      },
+      {
+        title: 'Iceberg detection (inferred)',
+        fields: [
+          { key: 'heatmap.showIcebergs', label: 'Show iceberg-like replenishment', type: 'checkbox' },
+          { key: 'heatmap.icebergMinCycles', label: 'Minimum consumption/refill cycles', type: 'number', min: 1, max: 100, step: 1 },
+          { key: 'heatmap.icebergMinAbsorbed', label: 'Minimum absorbed contracts', type: 'number', min: 1, max: 10000000, step: 1 },
+          { key: 'heatmap.icebergMaxDistanceTicks', label: 'Maximum ticks from touch', type: 'number', min: 0, max: 50, step: 1 },
+        ],
+        note: 'Heuristic: repeated cycles where displayed size on one price/side is consumed by aggressive trades and then replenished within the refill window, with limited pulling. Blue ▼/▲ markers show inferred ask-side/bid-side icebergs; the number is cumulative contracts absorbed. Hidden iceberg quantities and participant identity are not published by Rithmic.',
+      },
+    ];
+  }
   return [];
 }
 
@@ -1923,7 +2534,7 @@ function handleSettingsChange(event) {
     value = raw !== '' && Number.isFinite(Number(raw)) && /(Ticks|ticks|bracketMinutes|maxSessions|valueAreaMethod|sessions|display|colorMode|source|profileColor|textColor|scaling|contrast)/.test(key)
       ? raw
       : raw;
-    if (['footprint.ticksPerRow', 'footprint.historySessions', 'tpo.letterTicks'].includes(key)) value = Number(raw);
+    if (['footprint.ticksPerRow', 'footprint.historySessions', 'tpo.letterTicks', 'heatmap.bubbleWindowMs'].includes(key)) value = Number(raw);
   } else {
     return;
   }
@@ -1954,6 +2565,16 @@ function handleSettingsChange(event) {
     applyBarPeriodNote();
   } else if (state.mode === 'tpo') {
     recomputeTpoProfiles();
+  } else if (state.mode === 'heatmap') {
+    const historyChanged = previous.heatmap.historyMinutes !== state.settings.heatmap.historyMinutes;
+    syncHeatmapControls();
+    if (historyChanged) {
+      loadHeatmapData({ preserveView: false });
+    } else if (heatmapRenderer) {
+      heatmapRenderer.setSettings(state.settings);
+      updateModeStatus();
+    }
+    applyBarPeriodNote();
   }
 }
 
@@ -1971,6 +2592,11 @@ function initModeRenderers() {
   });
   tpoRenderer = new TpoChart(els.tpoCanvas, {
     onHover: (info) => showModeTooltip(info?.text ?? null),
+  });
+  heatmapRenderer = new HeatmapChart(els.heatmapCanvas, {
+    onHover: (info) => showModeTooltip(info?.text ?? null),
+    onViewChange: (info) => syncHeatmapControls({ followLive: info?.followLive }),
+    onNeedHistory: (beforeMs) => requestHeatmapHistory(beforeMs),
   });
 }
 
@@ -2017,6 +2643,8 @@ function connect() {
       sendWs({ type: 'footprint-subscribe', ...footprintSubscribePayload() });
     } else if (state.mode === 'tpo') {
       sendWs({ type: 'tpo-subscribe' });
+    } else if (state.mode === 'heatmap') {
+      loadHeatmapData({ preserveView: true, silent: true });
     }
     if (state.mbo.open) sendWs({ type: 'mbo-subscribe', ...MBO_SUBSCRIBE_OPTIONS });
   });
@@ -2072,13 +2700,49 @@ function boot() {
     els.settingsReset.addEventListener('click', () => {
       state.settings = saveSettings(window.localStorage, normalizeSettings(null));
       renderSettingsUI();
+      syncHeatmapControls();
       if (state.mode === 'footprint') loadFootprintData();
       else if (state.mode === 'tpo') recomputeTpoProfiles();
+      else if (state.mode === 'heatmap') loadHeatmapData({ preserveView: false });
       applyBarPeriodNote();
     });
   }
   if (els.settingsBody) {
     els.settingsBody.addEventListener('change', handleSettingsChange);
+  }
+  if (els.heatmapBrightness) {
+    const applyBrightness = (commit) => {
+      const value = Number(els.heatmapBrightness.value);
+      if (!Number.isFinite(value)) return;
+      state.settings = saveSettings(window.localStorage, withSetting('heatmap.brightness', value));
+      syncHeatmapControls();
+      if (heatmapRenderer) heatmapRenderer.setSettings(state.settings);
+      if (commit) {
+        renderSettingsUI();
+        const panelInput = els.settingsBody?.querySelector('[data-setting="heatmap.brightness"]');
+        if (panelInput instanceof HTMLInputElement) panelInput.value = String(state.settings.heatmap.brightness);
+      }
+    };
+    els.heatmapBrightness.addEventListener('input', () => applyBrightness(false));
+    els.heatmapBrightness.addEventListener('change', () => applyBrightness(true));
+  }
+  if (els.heatmapLive) {
+    els.heatmapLive.addEventListener('click', () => {
+      heatmapRenderer?.goLive();
+      syncHeatmapControls({ followLive: true });
+    });
+  }
+  if (els.heatmapPriceIn) {
+    els.heatmapPriceIn.addEventListener('click', () => heatmapRenderer?.zoomPrice(1.25));
+  }
+  if (els.heatmapPriceOut) {
+    els.heatmapPriceOut.addEventListener('click', () => heatmapRenderer?.zoomPrice(0.8));
+  }
+  if (els.heatmapTimeIn) {
+    els.heatmapTimeIn.addEventListener('click', () => heatmapRenderer?.zoomTime(1 / 1.5));
+  }
+  if (els.heatmapTimeOut) {
+    els.heatmapTimeOut.addEventListener('click', () => heatmapRenderer?.zoomTime(1.5));
   }
   const resizeModes = () => {
     if (state.mode === 'candle') scheduleValueAreaLabels();
@@ -2092,7 +2756,7 @@ function boot() {
   let storedMode = 'candle';
   try {
     const rawMode = window.localStorage.getItem(MODE_STORAGE_KEY);
-    if (rawMode === 'footprint' || rawMode === 'tpo' || rawMode === 'candle') storedMode = rawMode;
+    if (rawMode === 'footprint' || rawMode === 'tpo' || rawMode === 'heatmap' || rawMode === 'candle') storedMode = rawMode;
   } catch {
     // ignore
   }
@@ -2101,6 +2765,7 @@ function boot() {
   if (els.modeSelect) els.modeSelect.value = storedMode;
   applyBarPeriodNote();
   renderSettingsUI();
+  syncHeatmapControls();
   connect();
   if (storedMode !== 'candle') setMode(storedMode);
   setInterval(updateFeedMeta, 1000);

@@ -1,4 +1,12 @@
 import { BarEngine } from './barEngine.js';
+import {
+  HEATMAP_RECORD_DEPTH_TICKS,
+  HeatmapEngine,
+  type HeatmapBucket,
+  type HeatmapLevel,
+  type HeatmapLiquiditySample,
+  type HeatmapMemoryCoverage,
+} from './heatmap.js';
 import { MboBookEngine, type MboViewOptions } from './mboBook.js';
 import { VolumeProfileEngine, type SessionWindow } from './valueArea.js';
 import type {
@@ -55,6 +63,7 @@ export class MarketState {
   private profileInstrumentKey?: string;
   private statusValue: ProviderStatus;
   private readonly mboEngine = new MboBookEngine();
+  private readonly heatmapEngine = new HeatmapEngine();
   private mboStatusValue: MboStatus;
 
   constructor(options: MarketStateOptions) {
@@ -66,6 +75,7 @@ export class MarketState {
       state: options.mboEnabled ? 'connecting' : 'disabled',
       ordersCount: 0,
     };
+    this.mboEngine.setFlowListener((signal) => this.heatmapEngine.recordFlow(signal));
     this.statusValue = {
       provider: options.provider,
       state: 'idle',
@@ -96,6 +106,7 @@ export class MarketState {
   setInstrument(instrument: Instrument): void {
     this.instrumentValue = instrument;
     this.mboEngine.setMarket(instrument.symbol, instrument.exchange);
+    this.heatmapEngine.setInstrument(instrument);
     const instrumentKey = `${instrument.symbol}/${instrument.exchange}/${instrument.tickSize}`;
     if (!this.profileEngine || this.profileInstrumentKey !== instrumentKey) {
       this.profileInstrumentKey = instrumentKey;
@@ -219,6 +230,7 @@ export class MarketState {
   }
 
   setMboStatus(status: MboStatus): void {
+    if (status.state !== 'synced') this.heatmapEngine.resetFlowTracking();
     this.mboStatusValue = {
       ...status,
       ordersCount: this.mboEngine.getOrdersCount(),
@@ -242,6 +254,9 @@ export class MarketState {
     updates: MboOrderEvent[];
     timeMs: number;
   }): void {
+    // A snapshot is a new book epoch: prior pending consumption/refill cycles
+    // cannot be matched safely across the resync.
+    this.heatmapEngine.resetFlowTracking();
     this.mboEngine.loadSnapshot(
       input.frames,
       input.sequence,
@@ -291,6 +306,79 @@ export class MarketState {
     return this.mboEngine.getActivityBuckets(fromSec, toSec);
   }
 
+  /** Finalize completed heatmap buckets up to now using the current MBO or L2 book. */
+  advanceHeatmap(nowMs: number = this.now()): HeatmapBucket[] {
+    return this.heatmapEngine.advance(nowMs, this.buildHeatmapLiquidity());
+  }
+
+  getHeatmapBuckets(fromMs = 0, toMs = Number.POSITIVE_INFINITY): HeatmapBucket[] {
+    return this.heatmapEngine.getBuckets(fromMs, toMs);
+  }
+
+  getHeatmapMemoryCoverage(): HeatmapMemoryCoverage {
+    return this.heatmapEngine.getMemoryCoverage();
+  }
+
+  private buildHeatmapLiquidity(): HeatmapLiquiditySample | null {
+    const instrument = this.instrumentValue;
+    if (!instrument) return null;
+    const tickSize = Number.isFinite(Number(instrument.tickSize)) && Number(instrument.tickSize) > 0
+      ? Number(instrument.tickSize)
+      : 0.25;
+    const depthTicks = HEATMAP_RECORD_DEPTH_TICKS;
+    const tolerance = depthTicks * tickSize + tickSize * 0.5 + 1e-9;
+
+    const l2Synced = this.bookValue?.state === 'synced';
+    const mboSynced = this.mboStatusValue.state === 'synced';
+
+    let source: 'mbo' | 'l2';
+    let raw: HeatmapLevel[];
+    if (mboSynced) {
+      source = 'mbo';
+      raw = this.mboEngine.getAggregatedLevels();
+    } else if (l2Synced && this.bookValue) {
+      source = 'l2';
+      const byPrice = new Map<number, HeatmapLevel>();
+      const add = (price: number, size: number, side: 'bid' | 'ask') => {
+        if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(size) || size <= 0) return;
+        const key = Number(price.toPrecision(12));
+        const entry = byPrice.get(key) ?? { price: key, bid: 0, ask: 0 };
+        if (side === 'bid') entry.bid += size;
+        else entry.ask += size;
+        byPrice.set(key, entry);
+      };
+      for (const level of this.bookValue.bids ?? []) add(level.price, level.size, 'bid');
+      for (const level of this.bookValue.asks ?? []) add(level.price, level.size, 'ask');
+      raw = [...byPrice.values()].sort((a, b) => a.price - b.price);
+    } else {
+      return null;
+    }
+
+    const center = this.heatmapReferencePrice(raw);
+    if (center === null) return null;
+    const levels = raw.filter((level) => Math.abs(level.price - center) <= tolerance);
+    return { source, levels, bandLow: center - tolerance, bandHigh: center + tolerance };
+  }
+
+  private heatmapReferencePrice(mboLevels: HeatmapLevel[]): number | null {
+    const book = this.bookValue;
+    if (book?.state === 'synced') {
+      const bid = Number(book.bids?.[0]?.price);
+      const ask = Number(book.asks?.[0]?.price);
+      if (Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask > 0) return (bid + ask) / 2;
+    }
+    const last = Number(this.lastTradeValue?.price);
+    if (Number.isFinite(last) && last > 0) return last;
+    let bestBid: number | null = null;
+    let bestAsk: number | null = null;
+    for (const level of mboLevels) {
+      if (level.bid > 0 && (bestBid === null || level.price > bestBid)) bestBid = level.price;
+      if (level.ask > 0 && (bestAsk === null || level.price < bestAsk)) bestAsk = level.price;
+    }
+    if (bestBid !== null && bestAsk !== null) return (bestBid + bestAsk) / 2;
+    return bestBid ?? bestAsk;
+  }
+
   applyTrade(trade: Trade): Bar | null {
     this.lastTradeValue = trade;
     this.statusValue = { ...this.statusValue, lastTradeAt: Date.now() };
@@ -301,6 +389,7 @@ export class MarketState {
       size: trade.size,
       aggressor: trade.aggressor,
     });
+    this.heatmapEngine.recordTrade(trade);
     const result = this.barEngine.applyTrade({
       price: trade.price,
       size: trade.size,

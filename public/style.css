@@ -612,32 +612,132 @@ body.ws-down #chart { opacity: 0.72; }
   touch-action: none;
 }
 .chart-mode-footprint #footprint-canvas,
-.chart-mode-tpo #tpo-canvas {
+.chart-mode-tpo #tpo-canvas,
+.chart-mode-heatmap #heatmap-canvas {
   display: block;
   pointer-events: auto;
 }
 .chart-mode-footprint #profile-canvas,
 .chart-mode-tpo #profile-canvas,
+.chart-mode-heatmap #profile-canvas,
 .chart-mode-footprint #va-labels,
-.chart-mode-tpo #va-labels {
+.chart-mode-tpo #va-labels,
+.chart-mode-heatmap #va-labels {
   display: none;
 }
 .chart-mode-footprint #lw-chart,
-.chart-mode-tpo #lw-chart {
+.chart-mode-tpo #lw-chart,
+.chart-mode-heatmap #lw-chart {
   visibility: hidden;
   pointer-events: none;
 }
 .chart-mode-footprint #session-badge,
-.chart-mode-tpo #session-badge {
+.chart-mode-tpo #session-badge,
+.chart-mode-heatmap #session-badge {
   top: auto;
   bottom: 42px;
   left: 10px;
 }
 .chart-mode-footprint #ohlc-tooltip,
-.chart-mode-tpo #ohlc-tooltip {
+.chart-mode-tpo #ohlc-tooltip,
+.chart-mode-heatmap #ohlc-tooltip {
   white-space: pre-line;
   max-width: min(520px, 70vw);
   z-index: 8;
+}
+.heatmap-controls {
+  position: absolute;
+  top: 8px;
+  right: 94px;
+  z-index: 5;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-dark);
+  border-radius: 4px;
+  background: rgba(18, 10, 30, 0.9);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.chart-mode-heatmap .heatmap-controls {
+  display: flex;
+}
+.heatmap-brightness {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lavender);
+  font-size: 10px;
+}
+.heatmap-brightness input[type="range"] {
+  width: 108px;
+  height: 14px;
+  accent-color: #ff6b6b;
+  cursor: pointer;
+}
+.heatmap-brightness-value {
+  min-width: 34px;
+  color: var(--text-body);
+  text-align: right;
+}
+.heatmap-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 7px;
+  border-left: 1px solid var(--border-dark);
+}
+.heatmap-zoom-label {
+  margin-right: 2px;
+  color: var(--text-dim);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.heatmap-zoom-btn {
+  width: 20px;
+  height: 19px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: rgba(42, 22, 63, 0.55);
+  color: var(--lavender);
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+.heatmap-zoom-btn:hover {
+  border-color: #ff6b8a;
+  color: #ffffff;
+  background: rgba(255, 107, 138, 0.16);
+}
+.heatmap-zoom-btn:active {
+  background: rgba(255, 107, 138, 0.28);
+}
+.heatmap-live {
+  padding: 3px 8px;
+  font-size: 10px;
+}
+.heatmap-live.heatmap-live-off {
+  border-color: rgba(255, 212, 0, 0.65);
+  color: #ffd400;
+  background: rgba(255, 212, 0, 0.1);
+}
+.heatmap-control-hint {
+  color: var(--text-dim);
+  font-size: 10px;
+}
+@media (max-width: 1450px) {
+  .heatmap-control-hint { display: none; }
+}
+@media (max-width: 900px) {
+  .heatmap-zoom-label { display: none; }
+  .heatmap-brightness input[type="range"] { width: 76px; }
 }
 .va-labels {
   position: absolute;
