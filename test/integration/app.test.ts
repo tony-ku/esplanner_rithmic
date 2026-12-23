@@ -871,6 +871,9 @@ test('full app: REST + browser WebSocket snapshot/state/bars, official bar overr
   const coreJs = await fetch(`${base}/chart-core.js`);
   assert.equal(coreJs.status, 200);
   assert.equal((await coreJs.text()).includes('test-pass'), false);
+  const axisLabelsJs = await fetch(`${base}/axis-labels.js`);
+  assert.equal(axisLabelsJs.status, 200);
+  assert.match(await axisLabelsJs.text(), /createPriceAxisLabelPrimitive/);
 
   // REST snapshot/book/config/health must never leak credentials.
   const snapshotResponse = await fetch(`${base}/api/snapshot`);

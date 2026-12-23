@@ -883,75 +883,23 @@ body.ws-down #chart { opacity: 0.72; }
   pointer-events: none;
   overflow: hidden;
 }
-.va-label {
-  position: absolute;
-  transform: translateY(-50%);
-  padding: 1px 6px;
-  border-radius: 3px;
-  border: 1px solid rgba(255, 212, 0, 0.42);
-  background: rgba(26, 15, 42, 0.9);
-  color: #ffe27a;
-  font-family: var(--mono);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  line-height: 1.45;
-  white-space: nowrap;
-  box-shadow: 0 0 6px rgba(0, 0, 0, 0.35);
-}
-.va-label.va-vah { border-color: rgba(255, 212, 0, 0.5); }
-.va-label.va-val { border-color: rgba(255, 212, 0, 0.32); color: #f4d889; }
-.va-label.va-both { border-color: rgba(255, 212, 0, 0.5); }
-.va-label.va-prev-vpoc,
-.va-label.va-prev-vah,
-.va-label.va-prev-val,
-.va-label.va-prev-both {
-  background: rgba(18, 14, 38, 0.88);
-  border-style: dashed;
-  border-color: rgba(122, 162, 255, 0.52);
-  color: #b9c9ff;
-  font-weight: 500;
-}
-.va-label.va-prev-vpoc {
-  border-color: rgba(255, 212, 0, 0.45);
-  color: #e5d28a;
-}
-.va-label.session-eth {
-  background: rgba(24, 15, 42, 0.92);
-  border-color: rgba(201, 160, 255, 0.48);
-  color: #dccbff;
-}
-.va-label.session-full {
-  background: rgba(18, 19, 40, 0.92);
-  border-color: rgba(122, 162, 255, 0.55);
-  color: #cfe0ff;
-}
-.va-label.session-rth {
-  background: rgba(17, 27, 29, 0.92);
-  border-color: rgba(126, 231, 135, 0.42);
-  color: #b8f5c0;
-}
-.va-label.session-ib {
-  background: rgba(17, 27, 29, 0.94);
-  border-color: rgba(126, 231, 135, 0.62);
-  color: #d8ffe0;
-}
-.va-label.va-rth-vwap {
-  border-color: rgba(255, 255, 255, 0.78);
-  color: #ffffff;
-}
-.va-label.level-hit {
-  text-decoration: line-through;
-  text-decoration-thickness: 1px;
-  opacity: 0.62;
-}
-
 .vpoc-ext {
   position: absolute;
   height: 2px;
   transform: translateY(-50%);
   background: #ffd400;
   box-shadow: 0 0 4px rgba(255, 212, 0, 0.35);
+  pointer-events: none;
+}
+.full-vwap-ext {
+  position: absolute;
+  height: 2px;
+  transform: translateY(-50%);
+  background-image: repeating-linear-gradient(
+    to right,
+    var(--full-vwap-color, #4da3ff) 0 2px,
+    transparent 2px 5px
+  );
   pointer-events: none;
 }
 

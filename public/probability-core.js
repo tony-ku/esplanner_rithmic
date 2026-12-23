@@ -22,6 +22,7 @@ const LABEL_HIT_KEYS = Object.freeze({
   ibl: 'ibLow',
   'ib-2x-high': 'ibHigh2x',
   'ib-2x-low': 'ibLow2x',
+  'prev-rth-close': 'prevRthClose',
 });
 
 /** Map a right-side session label kind to its canonical RTH-study target key. */

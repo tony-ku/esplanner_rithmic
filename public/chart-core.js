@@ -414,7 +414,6 @@ export function planSessionLevelLabels({
     add('rth-high', 'rth', 'RTH HIGH', rth.high, rth.complete);
     add('rth-low', 'rth', 'RTH LOW', rth.low, rth.complete);
     add('rth-mid', 'rth', 'RTH MID', rth.mid, rth.complete);
-    add('rth-close', 'rth', 'RTH CLOSE', rth.close, rth.complete);
     add('rth-vwap', 'rth', 'RTH VWAP', rth.vwap, rth.complete);
     add('ibh', 'ib', 'IBH', rth.ibh, rth.complete);
     add('ibl', 'ib', 'IBL', rth.ibl, rth.complete);
@@ -592,6 +591,35 @@ export function planVpocExtension({
   const segmentWidth = plotRight - xNum;
   if (segmentWidth <= 0) return null;
   return { left: xNum, top: yNum, width: segmentWidth };
+}
+
+/**
+ * Place a short horizontal marker immediately to the left of the right price
+ * scale (e.g. the FULL VWAP dotted stub). The marker never spans the chart.
+ */
+export function planRightAxisStub({
+  y,
+  width,
+  scaleWidth,
+  height,
+  length = 18,
+  margin = 2,
+}) {
+  if (![y, width, height].every((value) => value !== null && value !== undefined && Number.isFinite(Number(value)))) {
+    return null;
+  }
+  const yNum = Number(y);
+  const widthNum = Number(width);
+  const heightNum = Number(height);
+  const scale = Number.isFinite(Number(scaleWidth)) ? Math.max(0, Number(scaleWidth)) : 0;
+  const lengthNum = Number.isFinite(Number(length)) ? Math.max(0, Number(length)) : 0;
+  const marginNum = Number.isFinite(Number(margin)) ? Math.max(0, Number(margin)) : 0;
+  if (yNum < marginNum || yNum > heightNum - marginNum) return null;
+  const plotRight = widthNum - scale;
+  const available = plotRight - marginNum;
+  if (available <= 0 || lengthNum <= 0) return null;
+  const stubWidth = Math.min(lengthNum, available);
+  return { left: plotRight - stubWidth, top: yNum, width: stubWidth };
 }
 
 export function describeValueArea(valueArea) {

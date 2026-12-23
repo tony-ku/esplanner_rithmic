@@ -15,6 +15,7 @@ import {
   formatVolume,
   layoutLabelEntries,
   mapStatus,
+  planRightAxisStub,
   planSessionLevelLabels,
   planValueAreaLabels,
   planValueAreaOverlayLabels,
@@ -233,7 +234,7 @@ test('planSessionLevelLabels formats ETH, Full VWAP, RTH and IB labels with coll
   assert.ok(texts.includes('RTH HIGH 7012.00*'));
   assert.ok(texts.includes('RTH LOW 6998.00*'));
   assert.ok(texts.includes('RTH MID 7005.00*'));
-  assert.ok(texts.includes('RTH CLOSE 7011.00*'));
+  assert.ok(!texts.some((text: string) => text.startsWith('RTH CLOSE')));
   assert.ok(texts.includes('RTH VWAP 7006.50*'));
   assert.ok(texts.includes('IBH 7008.00*'));
   assert.ok(texts.includes('IBL 6999.00*'));
@@ -387,6 +388,30 @@ test('buildVpocStepSeries carries VPOC forward in step data, collapses intra-bar
 
   assert.deepEqual(buildVpocStepSeries({ history: [], barTimes: bars }), []);
   assert.deepEqual(buildVpocStepSeries({ history: [{ timeMs: sessionStart, price: 7000 }], barTimes: [] }), []);
+});
+
+test('planRightAxisStub places a short marker immediately left of the price scale', () => {
+  assert.deepEqual(planRightAxisStub({ y: 220, width: 1000, scaleWidth: 140, height: 700 }), {
+    left: 842,
+    top: 220,
+    width: 18,
+  });
+  assert.deepEqual(
+    planRightAxisStub({ y: 220, width: 1000, scaleWidth: 140, height: 700, length: 10 }),
+    { left: 850, top: 220, width: 10 },
+  );
+  // Very narrow plot: the stub shrinks instead of crossing the scale margin.
+  assert.deepEqual(planRightAxisStub({ y: 50, width: 100, scaleWidth: 90, height: 100 }), {
+    left: 2,
+    top: 50,
+    width: 8,
+  });
+  assert.equal(planRightAxisStub({ y: 220, width: 1000, scaleWidth: 140, height: 700, margin: 2 })?.left, 842);
+  assert.equal(planRightAxisStub({ y: -5, width: 1000, scaleWidth: 140, height: 700 }), null);
+  assert.equal(planRightAxisStub({ y: 720, width: 1000, scaleWidth: 140, height: 700 }), null);
+  assert.equal(planRightAxisStub({ y: null, width: 1000, scaleWidth: 140, height: 700 }), null);
+  assert.equal(planRightAxisStub({ y: 220, width: 1000, scaleWidth: 140, height: 700, length: 0 }), null);
+  assert.equal(planRightAxisStub({ y: 220, width: 100, scaleWidth: 100, height: 700 }), null);
 });
 
 test('planVpocExtension draws only from the latest VPOC point to the right price scale', () => {

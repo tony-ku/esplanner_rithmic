@@ -15,6 +15,7 @@ test('chartLabelHitKey maps only matching session-level labels', () => {
   assert.equal(chartLabelHitKey('ibl'), 'ibLow');
   assert.equal(chartLabelHitKey('ib-2x-high'), 'ibHigh2x');
   assert.equal(chartLabelHitKey('ib-2x-low'), 'ibLow2x');
+  assert.equal(chartLabelHitKey('prev-rth-close'), 'prevRthClose');
   assert.equal(chartLabelHitKey('rth-open'), null);
   assert.equal(chartLabelHitKey('prev-vah'), null);
   assert.equal(chartLabelHitKey(undefined), null);

@@ -2,20 +2,21 @@ import {
   buildQuoteView,
   buildVpocStepSeries,
   buildVwapSeries,
-  describePreviousValueArea,
-  describeValueArea,
   formatCT,
   formatCTDateTime,
   formatPriceValue,
   formatVolume,
-  layoutLabelEntries,
   mapStatus,
-  planSessionLevelLabels,
-  planValueAreaOverlayLabels,
+  planRightAxisStub,
   planVpocExtension,
   sessionBandsFromTimes,
   sessionForEpoch,
 } from './chart-core.js';
+import {
+  AXIS_LABEL_FONT_SIZE,
+  FULL_VWAP_BLUE,
+  createPriceAxisLabelPrimitive,
+} from './axis-labels.js';
 import { loadSettings, normalizeSettings, saveSettings, DEFAULT_SETTINGS } from './settings-core.js';
 import { FootprintChart } from './footprint-chart.js';
 import { TpoChart } from './tpo-chart.js';
@@ -36,7 +37,6 @@ import {
   mergeMboActivityBuckets,
 } from './mbo-core.js';
 import {
-  chartLabelHitKey,
   describeProbabilityStudy,
   evaluateReportRowHit,
 } from './probability-core.js';
@@ -200,12 +200,12 @@ let candleSeries;
 let volumeSeries;
 let lastVpocStepData = [];
 let lastPriceLine = null;
-let vpocLine = null;
-let vpocLinePrice = null;
-let vpocLineTitle = null;
 let valueAreaLabelRaf = 0;
+let chartOverlaySyncRaf = 0;
+let axisLabelPrimitive = null;
 
 const VPOC_COLOR = '#ffd400';
+const FULL_VWAP_STUB_LENGTH = 18;
 
 function initChart() {
   chart = LightweightCharts.createChart(els.lwChart, {
@@ -213,7 +213,7 @@ function initChart() {
     layout: {
       background: { color: COLORS.chartBg },
       textColor: COLORS.text,
-      fontSize: 11,
+      fontSize: AXIS_LABEL_FONT_SIZE,
     },
     grid: {
       vertLines: { color: COLORS.grid },
@@ -245,11 +245,15 @@ function initChart() {
     wickDownColor: COLORS.down,
     priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
   });
+  axisLabelPrimitive = createPriceAxisLabelPrimitive();
+  candleSeries.attachPrimitive(axisLabelPrimitive);
 
   volumeSeries = chart.addHistogramSeries({
     priceFormat: { type: 'volume' },
     priceScaleId: 'vol',
     color: '#4a2352',
+    lastValueVisible: false,
+    priceLineVisible: false,
   });
   chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
 
@@ -695,41 +699,8 @@ function updatePriceLine() {
   }
 }
 
-function removeVpocLine() {
-  if (vpocLine) {
-    candleSeries.removePriceLine(vpocLine);
-    vpocLine = null;
-    vpocLinePrice = null;
-    vpocLineTitle = null;
-  }
-}
-
 function applyValueArea() {
   if (state.mode !== 'candle') return;
-  const va = state.valueArea;
-  if (!va || va.vpoc === null || va.vpoc === undefined || !Number.isFinite(Number(va.vpoc))) {
-    removeVpocLine();
-  } else {
-    const price = Number(va.vpoc);
-    const title = va.complete === false ? 'VPOC (partial)' : 'VPOC';
-    if (!vpocLine) {
-      vpocLine = candleSeries.createPriceLine({
-        price,
-        color: VPOC_COLOR,
-        lineWidth: 2,
-        lineStyle: LightweightCharts.LineStyle.Solid,
-        lineVisible: false,
-        axisLabelVisible: true,
-        title,
-      });
-      vpocLinePrice = price;
-      vpocLineTitle = title;
-    } else if (vpocLinePrice !== price || vpocLineTitle !== title) {
-      vpocLine.applyOptions({ price, title });
-      vpocLinePrice = price;
-      vpocLineTitle = title;
-    }
-  }
   applyVpocSteps();
   scheduleValueAreaLabels();
 }
@@ -781,54 +752,37 @@ function scheduleValueAreaLabels() {
   });
 }
 
-function describeSessionLevels(name, session) {
-  if (!session || typeof session !== 'object') return '';
-  const parts = [name];
-  if (session.sessionDate) parts.push(session.sessionDate);
-  if (
-    Number.isFinite(Number(session.sessionStartMs)) &&
-    Number.isFinite(Number(session.sessionEndMs))
-  ) {
-    parts.push(
-      `${formatCT(Number(session.sessionStartMs) / 1000, false)}–${formatCT(Number(session.sessionEndMs) / 1000, false)} CT`,
-    );
-  }
-  if (session.complete === false) parts.push('partial session');
-  if (session.source) parts.push(`source: ${session.source}`);
-  return parts.join(' · ');
+function rightPriceScaleWidth() {
+  if (!chart) return 64;
+  const width =
+    typeof chart.priceScale('right').width === 'function' ? chart.priceScale('right').width() : 64;
+  const numeric = Number(width);
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : 64;
 }
 
-function describeFullVwapLevels(full) {
-  if (!full || typeof full !== 'object') return '';
-  const parts = ['Full session 17:00–16:00 CT'];
-  if (full.sessionDate) parts.push(full.sessionDate);
-  if (full.complete === false) parts.push('partial session');
-  if (full.source) parts.push(`source: ${full.source}`);
-  return parts.join(' · ');
+function syncChartNotePosition() {
+  if (!chart || !els.chartNote) return;
+  els.chartNote.style.right = `${Math.round(rightPriceScaleWidth() + 12)}px`;
 }
 
-function updateValueAreaLabels() {
-  if (state.mode !== 'candle') return;
-  if (!els.vaLabels || !candleSeries) return;
-  const va = state.valueArea;
-  const previous = state.previousValueArea;
-  const sessionLevels = state.sessionLevels;
-  const hasSessionLabels = Boolean(
-    sessionLevels && (sessionLevels.eth || sessionLevels.rth || sessionLevels.fullVwap),
-  );
-  if (!va && !previous && !hasSessionLabels) {
+function updatePriceLevelExtensions() {
+  if (!els.vaLabels || !chart || !candleSeries) return;
+  if (state.mode !== 'candle') {
     els.vaLabels.replaceChildren();
     return;
   }
+  const width = els.chart.clientWidth;
   const height = els.chart.clientHeight;
-  if (!height) return;
-  const precision = precisionFor();
-  const scaleWidth =
-    typeof chart.priceScale('right').width === 'function' ? chart.priceScale('right').width() : 64;
+  if (!width || !height) {
+    els.vaLabels.replaceChildren();
+    return;
+  }
+  const scaleWidth = rightPriceScaleWidth();
   const nodes = [];
 
   // Short current-VPOC extension from the latest developing-VPOC point to the
   // right price scale (the built-in price line only supplies the axis label).
+  const va = state.valueArea;
   if (va && lastVpocStepData.length > 0) {
     const lastStep = lastVpocStepData[lastVpocStepData.length - 1];
     const yVpoc = candleSeries.priceToCoordinate(Number(lastStep.value));
@@ -836,7 +790,7 @@ function updateValueAreaLabels() {
     const segment = planVpocExtension({
       y: yVpoc,
       xStart,
-      width: els.chart.clientWidth,
+      width,
       scaleWidth,
       height,
     });
@@ -850,66 +804,70 @@ function updateValueAreaLabels() {
     }
   }
 
-  const currentPrice = (price) =>
-    price !== null && price !== undefined && Number.isFinite(Number(price))
-      ? candleSeries.priceToCoordinate(Number(price))
-      : null;
-  const yVah = va ? currentPrice(va.vah) : null;
-  const yVal = va ? currentPrice(va.val) : null;
-  const yPrevious = previous
-    ? {
-        vpoc: currentPrice(previous.vpoc),
-        vah: currentPrice(previous.vah),
-        val: currentPrice(previous.val),
-      }
-    : null;
-  const valueAreaLayouts = planValueAreaOverlayLabels({
-    vah: va?.vah ?? null,
-    val: va?.val ?? null,
-    yVah,
-    yVal,
-    previous,
-    yPrevious,
-    height,
-    precision,
-    partial: va?.complete === false,
-  });
-  const sessionLayouts = planSessionLevelLabels({
-    eth: sessionLevels?.eth ?? null,
-    rth: sessionLevels?.rth ?? null,
-    fullVwap: sessionLevels?.fullVwap ?? null,
-    priceToY: currentPrice,
-    height,
-    precision,
-  });
-  const layouts = layoutLabelEntries([...valueAreaLayouts, ...sessionLayouts], height, 14, 4);
-  const currentTitle = describeValueArea(va);
-  const previousTitle = describePreviousValueArea(previous);
-  const ethTitle = describeSessionLevels('ETH session', sessionLevels?.eth);
-  const rthTitle = describeSessionLevels('RTH session', sessionLevels?.rth);
-  const fullVwapTitle = describeFullVwapLevels(sessionLevels?.fullVwap);
-  const touched = state.rthStudy?.touched ?? null;
-  for (const item of layouts) {
-    const div = document.createElement('div');
-    const hitKey = chartLabelHitKey(item.kind);
-    const hit = Boolean(hitKey && touched && touched[hitKey]);
-    div.className = `va-label va-${item.kind}${item.group ? ` session-${item.group}` : ''}${hit ? ' level-hit' : ''}`;
-    div.textContent = item.text;
-    div.style.top = `${item.y}px`;
-    div.style.right = `${Math.max(56, scaleWidth + 10)}px`;
-    let title = currentTitle;
-    if (item.kind.startsWith('prev-')) title = previousTitle;
-    else if (item.kind.startsWith('eth-') || item.kind === 'onvpoc') title = ethTitle;
-    else if (item.kind === 'full-vwap') title = fullVwapTitle;
-    else if (item.kind.startsWith('rth-')) title = rthTitle;
-    else if (item.kind === 'ibh' || item.kind === 'ibl' || item.kind.startsWith('ib-2x')) {
-      title = [rthTitle, 'Initial Balance 08:30–09:30 CT'].filter(Boolean).join(' · ');
+  // Short blue dotted stub immediately left of the right price axis for FULL VWAP.
+  const fullVwapValue = state.sessionLevels?.fullVwap?.value;
+  const fullVwapPrice =
+    fullVwapValue === null || fullVwapValue === undefined ? Number.NaN : Number(fullVwapValue);
+  if (Number.isFinite(fullVwapPrice)) {
+    const yFullVwap = candleSeries.priceToCoordinate(fullVwapPrice);
+    const pane = typeof chart.paneSize === 'function' ? chart.paneSize() : null;
+    const paneHeight = Number.isFinite(Number(pane?.height)) ? Number(pane.height) : height;
+    const stub = planRightAxisStub({
+      y: yFullVwap,
+      width,
+      scaleWidth,
+      height: paneHeight,
+      length: FULL_VWAP_STUB_LENGTH,
+    });
+    if (stub) {
+      const line = document.createElement('div');
+      line.className = 'full-vwap-ext';
+      line.style.left = `${stub.left}px`;
+      line.style.top = `${stub.top}px`;
+      line.style.width = `${stub.width}px`;
+      line.style.setProperty('--full-vwap-color', FULL_VWAP_BLUE);
+      nodes.push(line);
     }
-    if (hit) title = [title, 'Hit during RTH'].filter(Boolean).join(' · ');
-    if (title) div.title = title;
-    nodes.push(div);
   }
   els.vaLabels.replaceChildren(...nodes);
+}
+
+function scheduleChartOverlaySync() {
+  if (chartOverlaySyncRaf) return;
+  chartOverlaySyncRaf = window.requestAnimationFrame(() => {
+    chartOverlaySyncRaf = 0;
+    if (state.mode !== 'candle') return;
+    syncChartNotePosition();
+    updatePriceLevelExtensions();
+    drawProfileOverlay();
+  });
+}
+
+function updateValueAreaLabels() {
+  if (state.mode !== 'candle') return;
+  if (!candleSeries || !axisLabelPrimitive) return;
+  const va = state.valueArea;
+  const previous = state.previousValueArea;
+  const sessionLevels = state.sessionLevels;
+  const hasSessionLabels = Boolean(
+    sessionLevels && (sessionLevels.eth || sessionLevels.rth || sessionLevels.fullVwap),
+  );
+  const hasLabels = Boolean(va || previous || hasSessionLabels);
+  axisLabelPrimitive.setData(
+    hasLabels
+      ? {
+          valueArea: va,
+          previousValueArea: previous,
+          previousRthClose: state.rthStudy?.prevRth?.close ?? null,
+          sessionLevels,
+          precision: precisionFor(),
+          touched: state.rthStudy?.touched ?? null,
+        }
+      : null,
+  );
+  syncChartNotePosition();
+  updatePriceLevelExtensions();
+  scheduleChartOverlaySync();
 }
 
 function sessionBarRange(sessionStartMs, sessionEndMs) {
@@ -1992,6 +1950,7 @@ function setMode(nextMode) {
   }
   els.chart.classList.remove('chart-mode-candle', 'chart-mode-footprint', 'chart-mode-tpo', 'chart-mode-heatmap');
   els.chart.classList.add(`chart-mode-${mode}`);
+  if (mode !== 'candle' && els.chartNote) els.chartNote.style.right = '';
   if (els.modeSelect) els.modeSelect.value = mode;
   els.tooltip.hidden = true;
   els.tooltip.textContent = '';
