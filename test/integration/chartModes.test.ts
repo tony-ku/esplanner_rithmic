@@ -135,7 +135,14 @@ test('full app: rotation footprint bars (REST/WS, cached tape) and canonical TPO
     topBookLevels: 5,
     maxBars: 5000,
   };
-  const instance = createApp({ config, provider, logger: silent, now: () => nowMs, sleep: async () => undefined });
+  const instance = createApp({
+    config,
+    provider,
+    logger: silent,
+    now: () => nowMs,
+    sleep: async () => undefined,
+    conditionalProbabilitiesFile: 'definitely-missing-conditional-probabilities.md',
+  });
   let ws: WebSocket | undefined;
   t.after(async () => {
     try {
@@ -147,6 +154,13 @@ test('full app: rotation footprint bars (REST/WS, cached tape) and canonical TPO
   });
   await instance.start();
   const port = (instance.httpServer.address() as AddressInfo).port;
+
+  const missingProbabilities = (await (
+    await fetch(`http://127.0.0.1:${port}/api/conditional-probabilities`)
+  ).json()) as any;
+  assert.equal(missingProbabilities.available, false);
+  assert.equal(missingProbabilities.report, undefined);
+  assert.equal(missingProbabilities.rthStudy.phase, 'live');
 
   // Wait for market service profile seed to complete.
   const deadline = Date.now() + 3000;

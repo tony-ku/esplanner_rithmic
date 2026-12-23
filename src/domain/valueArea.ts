@@ -1,10 +1,26 @@
 import { decimalsForTickSize, priceToTicks, ticksToPrice } from './price.js';
+import {
+  computeRthOpenRegime,
+  emptyRthStudyRange,
+  emptyRthStudyTouched,
+  evaluateRthStudyTouches,
+  summarizeRthStudyRange,
+} from './rthStudy.js';
+import { summarizeSessionMinutes, type SessionMinutesSummary } from './sessionLevels.js';
 import type {
   Aggressor,
+  EthSessionLevelsSnapshot,
   FootprintMinute,
   FootprintPriceCell,
+  FullSessionVwapSnapshot,
   PreviousValueAreaSnapshot,
   ProfileSessionKind,
+  RthSessionLevelsSnapshot,
+  RthStudyIbLevels,
+  RthStudyReferenceLevels,
+  RthStudySnapshot,
+  RthVwapSeries,
+  SessionLevelsSnapshot,
   ValueAreaBucket,
   ValueAreaLevel,
   ValueAreaSessionProfile,
@@ -312,6 +328,57 @@ export function listProfileSessionsBetween(fromMs: number, toMs: number): Sessio
     }
   }
   return sessions.sort((a, b) => a.sessionStartMs - b.sessionStartMs);
+}
+
+function findEveningBeforeRth(rth: SessionWindow): SessionWindow | null {
+  const candidates = listProfileSessionsBetween(rth.sessionStartMs - 24 * 3600_000, rth.sessionStartMs);
+  return (
+    candidates.find(
+      (session) => session.kind === 'evening' && session.sessionEndMs === rth.sessionStartMs,
+    ) ?? null
+  );
+}
+
+function findRthAfterEvening(evening: SessionWindow): SessionWindow | null {
+  const candidates = listProfileSessionsBetween(evening.sessionEndMs, evening.sessionEndMs + 60_000);
+  return (
+    candidates.find(
+      (session) => session.kind === 'rth' && session.sessionStartMs === evening.sessionEndMs,
+    ) ?? null
+  );
+}
+
+/** Latest completed RTH session strictly before the given RTH session. */
+export function previousRthBefore(rth: SessionWindow): SessionWindow | null {
+  const candidates = listProfileSessionsBetween(rth.sessionStartMs - 5 * 24 * 3600_000, rth.sessionStartMs);
+  const previous = candidates
+    .filter(
+      (session) =>
+        session.kind === 'rth' &&
+        session.sessionKey !== rth.sessionKey &&
+        session.sessionEndMs <= rth.sessionStartMs,
+    )
+    .sort((a, b) => b.sessionStartMs - a.sessionStartMs);
+  return previous[0] ?? null;
+}
+
+/** RTH session the conditional-probability study is anchored to at `nowMs`. */
+export function studyRthSessionForContext(context: MarketSessionContext): SessionWindow | null {
+  if (context.active?.kind === 'rth') return context.active;
+  if (context.active?.kind === 'evening') return findRthAfterEvening(context.active);
+  if (context.previous?.kind === 'rth') return context.previous;
+  return null;
+}
+
+function combineProfileSources(
+  first: ValueAreaSource | undefined,
+  second: ValueAreaSource | undefined,
+): ValueAreaSource {
+  if (!first) return second ?? 'live';
+  if (!second) return first;
+  if (first === second) return first;
+  if (first === 'live' || second === 'live') return 'live';
+  return 'rithmic-profile+ticks';
 }
 
 export interface CalculatedValueArea {
@@ -725,6 +792,11 @@ export class VolumeProfileEngine {
   private version = 0;
   private cachedVersion = -1;
   private cachedSnapshot: ValueAreaSnapshot | null = null;
+  private readonly completedSummaryCache = new WeakMap<Map<number, FootprintMinute>, SessionMinutesSummary>();
+  private cachedSessionLevelsVersion = -1;
+  private cachedSessionLevels: Omit<SessionLevelsSnapshot, 'serverTime'> | null = null;
+  private cachedRthStudyVersion = -1;
+  private cachedRthStudy: RthStudySnapshot | null = null;
 
   constructor(options: ValueProfileEngineOptions) {
     if (!Number.isFinite(options.tickSize) || options.tickSize <= 0) {
@@ -820,6 +892,475 @@ export class VolumeProfileEngine {
       }
     }
     return profiles.sort((a, b) => a.sessionStartMs - b.sessionStartMs);
+  }
+
+  /**
+   * ETH/RTH session levels (ETH high/low/mid/ONVPOC, RTH open/high/low/mid/close,
+   * Initial Balance, Day/Full VWAP) plus cumulative RTH VWAP curves for every
+   * loaded RTH session. Derived from the same canonical minutes/trades as the
+   * volume profile, so seeding and reconnect paths stay consistent.
+   */
+  getSessionLevels(nowMs: number = this.now()): SessionLevelsSnapshot {
+    if (!this.cachedSessionLevels || this.cachedSessionLevelsVersion !== this.version) {
+      this.cachedSessionLevels = this.computeSessionLevels(nowMs);
+      this.cachedSessionLevelsVersion = this.version;
+    }
+    const core = this.cachedSessionLevels;
+    return {
+      activeKind: core.activeKind,
+      eth: core.eth ? { ...core.eth } : null,
+      rth: core.rth ? { ...core.rth } : null,
+      fullVwap: core.fullVwap ? { ...core.fullVwap } : null,
+      rthVwapSeries: core.rthVwapSeries.map((series) => ({
+        ...series,
+        points: series.points.map((point) => ({ ...point })),
+      })),
+      serverTime: nowMs,
+    };
+  }
+
+  private ibEndMsForRth(session: SessionWindow): number {
+    const [year, month, day] = session.sessionDate.split('-').map(Number);
+    return ctWallTimeToEpochMs(year, month, day, 9, 30);
+  }
+
+  private sessionMetaFor(
+    sessionKey: string,
+  ): { complete: boolean; source: ValueAreaSource } | null {
+    if (this.activeSession && this.activeKey === sessionKey) {
+      return { complete: this.complete, source: this.source };
+    }
+    const completed = this.completedSessions.get(sessionKey);
+    if (!completed) return null;
+    return { complete: completed.complete, source: completed.source };
+  }
+
+  private summarizeSessionMap(
+    minutes: Map<number, FootprintMinute> | undefined,
+    session: SessionWindow,
+    active: boolean,
+  ): SessionMinutesSummary | null {
+    if (!minutes || minutes.size === 0) return null;
+    const options =
+      session.kind === 'rth'
+        ? {
+            ibStartMs: session.sessionStartMs,
+            ibEndMs: this.ibEndMsForRth(session),
+            buildVwapPoints: true,
+          }
+        : { buildVwapPoints: false };
+    if (!active) {
+      const cached = this.completedSummaryCache.get(minutes);
+      if (cached) return cached;
+      const summary = summarizeSessionMinutes(minutes.values(), this.tickSize, options);
+      this.completedSummaryCache.set(minutes, summary);
+      return summary;
+    }
+    return summarizeSessionMinutes(minutes.values(), this.tickSize, options);
+  }
+
+  private completedSummary(session: SessionWindow): SessionMinutesSummary | null {
+    const entry = this.completedMinutes.get(session.sessionKey);
+    if (!entry) return null;
+    return this.summarizeSessionMap(entry.minutes, entry.session, false);
+  }
+
+  private valueAreaForSession(
+    sessionKey: string,
+    active: boolean,
+  ): { vah: number | null; val: number | null } | null {
+    if (active) {
+      const calculated = calculateValueArea(this.levels, this.tickSize, this.valueAreaPercent);
+      return calculated ? { vah: calculated.vah, val: calculated.val } : null;
+    }
+    const profile = this.completedSessions.get(sessionKey);
+    return profile ? { vah: profile.vah, val: profile.val } : null;
+  }
+
+  private buildEthLevels(
+    session: SessionWindow,
+    stats: SessionMinutesSummary,
+    meta: { complete: boolean; source: ValueAreaSource },
+    active: boolean,
+  ): EthSessionLevelsSnapshot | null {
+    if (stats.high === null && stats.low === null && stats.poc === null && stats.volume <= 0) {
+      return null;
+    }
+    const valueArea = this.valueAreaForSession(session.sessionKey, active);
+    return {
+      sessionKey: session.sessionKey,
+      sessionDate: session.sessionDate,
+      sessionStartMs: session.sessionStartMs,
+      sessionEndMs: session.sessionEndMs,
+      active,
+      complete: meta.complete,
+      source: meta.source,
+      open: stats.open,
+      high: stats.high,
+      low: stats.low,
+      mid: stats.high !== null && stats.low !== null ? (stats.high + stats.low) / 2 : null,
+      poc: stats.poc,
+      vah: valueArea?.vah ?? null,
+      val: valueArea?.val ?? null,
+      volume: stats.volume,
+    };
+  }
+
+  private buildRthLevels(
+    session: SessionWindow,
+    stats: SessionMinutesSummary,
+    meta: { complete: boolean; source: ValueAreaSource },
+    active: boolean,
+  ): RthSessionLevelsSnapshot | null {
+    if (
+      stats.open === null &&
+      stats.high === null &&
+      stats.low === null &&
+      stats.close === null &&
+      stats.volume <= 0 &&
+      stats.vwap === null
+    ) {
+      return null;
+    }
+    const ibh = stats.ibh;
+    const ibl = stats.ibl;
+    const ibRange = ibh !== null && ibl !== null ? ibh - ibl : null;
+    const ibMid = ibh !== null && ibl !== null ? (ibh + ibl) / 2 : null;
+    return {
+      sessionKey: session.sessionKey,
+      sessionDate: session.sessionDate,
+      sessionStartMs: session.sessionStartMs,
+      sessionEndMs: session.sessionEndMs,
+      active,
+      complete: meta.complete,
+      source: meta.source,
+      open: stats.open,
+      high: stats.high,
+      low: stats.low,
+      mid: stats.high !== null && stats.low !== null ? (stats.high + stats.low) / 2 : null,
+      close: stats.close,
+      vwap: stats.vwap,
+      volume: stats.volume,
+      ibh,
+      ibl,
+      ibMid,
+      ibRange,
+      ibHigh15x: ibh !== null && ibRange !== null ? ibh + 0.5 * ibRange : null,
+      ibLow15x: ibl !== null && ibRange !== null ? ibl - 0.5 * ibRange : null,
+      ibHigh2x: ibh !== null && ibRange !== null ? ibh + ibRange : null,
+      ibLow2x: ibl !== null && ibRange !== null ? ibl - ibRange : null,
+      ibStartMs: session.sessionStartMs,
+      ibEndMs: this.ibEndMsForRth(session),
+    };
+  }
+
+  private computeSessionLevels(nowMs: number): Omit<SessionLevelsSnapshot, 'serverTime'> {
+    const active = this.activeSession;
+    const activeKind = active ? (active.kind === 'rth' ? 'rth' : 'eth') : 'closed';
+    const context = getMarketSessionContext(nowMs);
+
+    const rthVwapSeries: RthVwapSeries[] = [];
+    for (const entry of this.completedMinutes.values()) {
+      if (entry.session.kind !== 'rth') continue;
+      const stats = this.summarizeSessionMap(entry.minutes, entry.session, false);
+      if (!stats || stats.vwapPoints.length === 0) continue;
+      rthVwapSeries.push({
+        sessionKey: entry.session.sessionKey,
+        sessionDate: entry.session.sessionDate,
+        sessionStartMs: entry.session.sessionStartMs,
+        sessionEndMs: entry.session.sessionEndMs,
+        active: false,
+        points: stats.vwapPoints,
+      });
+    }
+    let activeRthStats: SessionMinutesSummary | null = null;
+    if (active?.kind === 'rth') {
+      activeRthStats = this.summarizeSessionMap(this.activeMinutes, active, true);
+      if (activeRthStats && activeRthStats.vwapPoints.length > 0) {
+        rthVwapSeries.push({
+          sessionKey: active.sessionKey,
+          sessionDate: active.sessionDate,
+          sessionStartMs: active.sessionStartMs,
+          sessionEndMs: active.sessionEndMs,
+          active: true,
+          points: activeRthStats.vwapPoints,
+        });
+      }
+    }
+    rthVwapSeries.sort((a, b) => a.sessionStartMs - b.sessionStartMs);
+
+    // ETH display: active overnight session, or the completed overnight session
+    // that precedes the latest RTH (kept visible through RTH and the break).
+    let displayEth: SessionWindow | null = null;
+    let ethStats: SessionMinutesSummary | null = null;
+    let ethActive = false;
+    if (active?.kind === 'evening') {
+      displayEth = active;
+      ethActive = true;
+      ethStats = this.summarizeSessionMap(this.activeMinutes, active, true);
+    } else {
+      let rthForEth: SessionWindow | null = null;
+      if (active?.kind === 'rth') rthForEth = active;
+      else if (activeKind === 'closed' && context.previous?.kind === 'rth') rthForEth = context.previous;
+      if (rthForEth) {
+        displayEth = findEveningBeforeRth(rthForEth);
+        if (displayEth) ethStats = this.completedSummary(displayEth);
+      }
+    }
+    let eth: EthSessionLevelsSnapshot | null = null;
+    if (displayEth && ethStats) {
+      const meta = this.sessionMetaFor(displayEth.sessionKey);
+      if (meta) eth = this.buildEthLevels(displayEth, ethStats, meta, ethActive);
+    }
+
+    // RTH display: active RTH, or the just-completed RTH during the 16:00-17:00
+    // and weekend breaks. Deliberately null during the overnight ETH session.
+    let displayRth: SessionWindow | null = null;
+    let rthStats: SessionMinutesSummary | null = null;
+    let rthActive = false;
+    if (active?.kind === 'rth') {
+      displayRth = active;
+      rthActive = true;
+      rthStats = activeRthStats;
+    } else if (activeKind === 'closed' && context.previous?.kind === 'rth') {
+      displayRth = context.previous;
+      rthStats = this.completedSummary(displayRth);
+    }
+    let rth: RthSessionLevelsSnapshot | null = null;
+    if (displayRth && rthStats) {
+      const meta = this.sessionMetaFor(displayRth.sessionKey);
+      if (meta) rth = this.buildRthLevels(displayRth, rthStats, meta, rthActive);
+    }
+
+    let fullVwap: FullSessionVwapSnapshot | null = null;
+    const buildFull = (
+      sessionDate: string,
+      sessionStartMs: number,
+      sessionEndMs: number,
+      ethSession: SessionWindow | null,
+      rthSession: SessionWindow | null,
+      ethSummary: SessionMinutesSummary | null,
+      rthSummary: SessionMinutesSummary | null,
+      ethMeta: { complete: boolean; source: ValueAreaSource } | null,
+      rthMeta: { complete: boolean; source: ValueAreaSource } | null,
+      requireRth: boolean,
+      requireEth: boolean,
+    ): FullSessionVwapSnapshot | null => {
+      const pricedVolume = (ethSummary?.pricedVolume ?? 0) + (rthSummary?.pricedVolume ?? 0);
+      const notional = (ethSummary?.notional ?? 0) + (rthSummary?.notional ?? 0);
+      if (pricedVolume <= 0) return null;
+      const hasRequired =
+        (!requireEth || (ethSession !== null && ethMeta !== null)) &&
+        (!requireRth || (rthSession !== null && rthMeta !== null));
+      const complete =
+        hasRequired && (ethMeta?.complete ?? true) && (rthMeta?.complete ?? true);
+      return {
+        sessionDate,
+        sessionStartMs,
+        sessionEndMs,
+        value: notional / pricedVolume,
+        volume: (ethSummary?.volume ?? 0) + (rthSummary?.volume ?? 0),
+        complete,
+        source: combineProfileSources(ethMeta?.source, rthMeta?.source),
+        ethSessionKey: ethSession?.sessionKey ?? null,
+        rthSessionKey: rthSession?.sessionKey ?? null,
+      };
+    };
+
+    if (active?.kind === 'evening') {
+      const meta = this.sessionMetaFor(active.sessionKey);
+      const pairedRth = findRthAfterEvening(active);
+      const stats = this.summarizeSessionMap(this.activeMinutes, active, true);
+      fullVwap = buildFull(
+        active.sessionDate,
+        active.sessionStartMs,
+        pairedRth?.sessionEndMs ?? active.sessionEndMs,
+        active,
+        pairedRth,
+        stats,
+        null,
+        meta,
+        null,
+        false,
+        true,
+      );
+    } else if (active?.kind === 'rth') {
+      const pairedEth = findEveningBeforeRth(active);
+      const pairedEthStats = pairedEth ? this.completedSummary(pairedEth) : null;
+      const pairedEthMeta = pairedEth ? this.sessionMetaFor(pairedEth.sessionKey) : null;
+      const rthMeta = this.sessionMetaFor(active.sessionKey);
+      fullVwap = buildFull(
+        active.sessionDate,
+        pairedEth?.sessionStartMs ?? active.sessionStartMs,
+        active.sessionEndMs,
+        pairedEth,
+        active,
+        pairedEthStats,
+        activeRthStats,
+        pairedEthMeta,
+        rthMeta,
+        true,
+        true,
+      );
+    } else if (activeKind === 'closed' && context.previous?.kind === 'rth') {
+      const prevRth = context.previous;
+      const pairedEth = findEveningBeforeRth(prevRth);
+      const pairedEthStats = pairedEth ? this.completedSummary(pairedEth) : null;
+      const pairedEthMeta = pairedEth ? this.sessionMetaFor(pairedEth.sessionKey) : null;
+      const rthMeta = this.sessionMetaFor(prevRth.sessionKey);
+      const completedRthStats = this.completedSummary(prevRth);
+      fullVwap = buildFull(
+        prevRth.sessionDate,
+        pairedEth?.sessionStartMs ?? prevRth.sessionStartMs,
+        prevRth.sessionEndMs,
+        pairedEth,
+        prevRth,
+        pairedEthStats,
+        completedRthStats,
+        pairedEthMeta,
+        rthMeta,
+        true,
+        true,
+      );
+    }
+
+    return { activeKind, eth, rth, fullVwap, rthVwapSeries };
+  }
+
+  /**
+   * RTH-only touch study for the conditional-probabilities panel. Anchored to
+   * the upcoming/active/most-recent RTH session and using only RTH prints for
+   * touch evaluation (IB-family targets count after 09:30 CT).
+   */
+  getRthStudy(nowMs: number = this.now()): RthStudySnapshot {
+    if (!this.cachedRthStudy || this.cachedRthStudyVersion !== this.version) {
+      this.cachedRthStudy = this.computeRthStudy(nowMs);
+      this.cachedRthStudyVersion = this.version;
+    }
+    return this.cloneRthStudy(this.cachedRthStudy);
+  }
+
+  private cloneRthStudy(study: RthStudySnapshot): RthStudySnapshot {
+    return {
+      ...study,
+      eth: study.eth ? { ...study.eth } : null,
+      ib: study.ib ? { ...study.ib } : null,
+      prevRth: study.prevRth ? { ...study.prevRth } : null,
+      range: { ...study.range },
+      touched: { ...study.touched },
+    };
+  }
+
+  private studyReferenceFromEth(eth: EthSessionLevelsSnapshot | null): RthStudyReferenceLevels | null {
+    if (!eth) return null;
+    return {
+      open: eth.open,
+      high: eth.high,
+      low: eth.low,
+      mid: eth.mid,
+      close: null,
+      poc: eth.poc,
+      vah: eth.vah,
+      val: eth.val,
+    };
+  }
+
+  private studyIbFromRth(rth: RthSessionLevelsSnapshot | null): RthStudyIbLevels | null {
+    if (!rth) return null;
+    return {
+      high: rth.ibh,
+      low: rth.ibl,
+      mid: rth.ibMid,
+      high15x: rth.ibHigh15x,
+      low15x: rth.ibLow15x,
+      high2x: rth.ibHigh2x,
+      low2x: rth.ibLow2x,
+    };
+  }
+
+  private previousRthReference(prevRthSession: SessionWindow | null): RthStudyReferenceLevels | null {
+    if (!prevRthSession) return null;
+    const stats = this.completedSummary(prevRthSession);
+    if (!stats) return null;
+    const profile = this.completedSessions.get(prevRthSession.sessionKey);
+    return {
+      open: stats.open,
+      high: stats.high,
+      low: stats.low,
+      mid: stats.high !== null && stats.low !== null ? (stats.high + stats.low) / 2 : null,
+      close: stats.close,
+      poc: profile?.vpoc ?? stats.poc,
+      vah: profile?.vah ?? null,
+      val: profile?.val ?? null,
+    };
+  }
+
+  private computeRthStudy(nowMs: number): RthStudySnapshot {
+    const active = this.activeSession;
+    const context = getMarketSessionContext(nowMs);
+    const sessionLevels = this.getSessionLevels(nowMs);
+
+    let phase: RthStudySnapshot['phase'] = 'pre';
+    let studyRth: SessionWindow | null = null;
+    if (active?.kind === 'evening') {
+      phase = 'pre';
+      studyRth = findRthAfterEvening(active);
+    } else if (active?.kind === 'rth') {
+      phase = 'live';
+      studyRth = active;
+    } else if (context.previous?.kind === 'rth') {
+      phase = 'post';
+      studyRth = context.previous;
+    } else {
+      studyRth = studyRthSessionForContext(context);
+      phase = studyRth ? 'pre' : 'post';
+    }
+
+    const prevRthSession = studyRth ? previousRthBefore(studyRth) : null;
+    const ethRef = this.studyReferenceFromEth(sessionLevels.eth);
+    const ibRef = phase === 'pre' ? null : this.studyIbFromRth(sessionLevels.rth);
+    const prevRthRef = this.previousRthReference(prevRthSession);
+
+    let range = emptyRthStudyRange();
+    if (studyRth && phase !== 'pre') {
+      const minutes =
+        phase === 'live'
+          ? active?.kind === 'rth' && active.sessionKey === studyRth.sessionKey
+            ? this.activeMinutes
+            : undefined
+          : this.completedMinutes.get(studyRth.sessionKey)?.minutes;
+      if (minutes && minutes.size > 0) {
+        range = summarizeRthStudyRange(minutes.values(), this.ibEndMsForRth(studyRth));
+      }
+    }
+
+    let touched = emptyRthStudyTouched();
+    let regime: RthStudySnapshot['regime'] = null;
+    if (phase !== 'pre') {
+      touched = evaluateRthStudyTouches({
+        eth: ethRef,
+        ib: ibRef,
+        prevRth: prevRthRef,
+        range,
+        tickSize: this.tickSize,
+      });
+      regime = computeRthOpenRegime(range.rthOpen, prevRthRef, this.tickSize);
+    }
+
+    return {
+      phase,
+      rthSessionKey: studyRth?.sessionKey ?? null,
+      rthSessionDate: studyRth?.sessionDate ?? null,
+      rthStartMs: studyRth?.sessionStartMs ?? null,
+      ibEndMs: studyRth ? this.ibEndMsForRth(studyRth) : null,
+      rthEndMs: studyRth?.sessionEndMs ?? null,
+      regime,
+      eth: ethRef,
+      ib: ibRef,
+      prevRth: prevRthRef,
+      range,
+      touched,
+    };
   }
 
   /**

@@ -20,6 +20,7 @@ const ctWithoutSeconds = new Intl.DateTimeFormat('en-US', {
 const ctWithDate = new Intl.DateTimeFormat('en-US', {
   timeZone: CT_TIME_ZONE,
   hourCycle: 'h23',
+  weekday: 'short',
   month: '2-digit',
   day: '2-digit',
   hour: '2-digit',
@@ -33,7 +34,7 @@ function partsFor(formatter, epochSec) {
     return found ? found.value : '00';
   };
   const hh = get('hour') === '24' ? '00' : get('hour');
-  return { hh, mm: get('minute'), ss: get('second') };
+  return { hh, mm: get('minute'), ss: get('second'), weekday: get('weekday') };
 }
 
 /** epochSec is Unix epoch seconds (UTC). Returns HH:MM or HH:MM:SS in America/Chicago. */
@@ -55,14 +56,25 @@ export function formatCTDateTime(epochSec) {
   return `${get('month')}/${get('day')} ${hh}:${get('minute')}`;
 }
 
-/** Visual session classification in CT (display-only, not an exchange calendar). */
+/**
+ * Visual session classification in CT: ETH 17:00-08:30 (Sun-Thu evening),
+ * RTH 08:30-16:00 weekdays, closed 16:00-17:00 and weekends. Clock-based, not
+ * an exchange holiday/half-day calendar.
+ */
 export function sessionForEpoch(epochSec) {
   if (!Number.isFinite(epochSec)) return { key: 'unknown', label: '—' };
-  const { hh, mm } = partsFor(ctWithoutSeconds, epochSec);
+  const { hh, mm, weekday } = partsFor(ctWithDate, epochSec);
   const mins = parseInt(hh, 10) * 60 + parseInt(mm, 10);
+  if (weekday === 'Sat') return { key: 'closed', label: 'Closed · Weekend' };
+  if (weekday === 'Sun') {
+    return mins >= 17 * 60
+      ? { key: 'eth', label: 'ETH · Overnight' }
+      : { key: 'closed', label: 'Closed · Weekend' };
+  }
+  if (weekday === 'Fri' && mins >= 16 * 60) return { key: 'closed', label: 'Closed · Weekend' };
   if (mins >= 8 * 60 + 30 && mins < 16 * 60) return { key: 'rth', label: 'RTH · Day Session' };
   if (mins >= 16 * 60 && mins < 17 * 60) return { key: 'closed', label: 'Closed · Globex Break' };
-  return { key: 'on', label: 'ON · Evening / Overnight' };
+  return { key: 'eth', label: 'ETH · Overnight' };
 }
 
 export function formatPriceValue(price, precision = 2) {
@@ -172,7 +184,7 @@ export function buildQuoteView({ lastTrade, quote, instrument, firstOpen, lastBa
  * range are omitted; overlapping labels are nudged apart; identical VAH/VAL
  * prices merge into one combined label.
  */
-function layoutLabelEntries(entries, height, minGap, margin) {
+export function layoutLabelEntries(entries, height, minGap, margin) {
   if (entries.length === 0) return [];
   entries.sort((a, b) => a.y - b.y);
   for (let i = 0; i < entries.length; i += 1) {
@@ -350,6 +362,148 @@ export function planValueAreaOverlayLabels({
     }
   }
   return layoutLabelEntries(entries, height, minGap, margin);
+}
+
+/**
+ * Plan right-edge labels for ETH/RTH session levels, Initial Balance, and
+ * Full VWAP. Labels outside the visible price range are omitted; the result is
+ * collision-nudged so the caller can re-run layoutLabelEntries after merging
+ * these with the existing VAH/VAL and prior-session labels.
+ */
+export function planSessionLevelLabels({
+  eth = null,
+  rth = null,
+  fullVwap = null,
+  priceToY,
+  height,
+  precision = 2,
+  minGap = 14,
+  margin = 4,
+}) {
+  if (typeof priceToY !== 'function' || !Number.isFinite(Number(height))) return [];
+  const heightNum = Number(height);
+  const inside = (y) =>
+    y !== null && y !== undefined && Number.isFinite(Number(y)) && Number(y) >= margin && Number(y) <= heightNum - margin;
+  const entries = [];
+
+  const add = (kind, group, label, price, complete) => {
+    if (price === null || price === undefined || !Number.isFinite(Number(price))) return;
+    const y = priceToY(Number(price));
+    if (!inside(y)) return;
+    const suffix = complete === false ? '*' : '';
+    entries.push({
+      kind,
+      group,
+      price: Number(price),
+      y: Number(y),
+      text: `${label} ${formatPriceValue(price, precision)}${suffix}`,
+    });
+  };
+
+  if (eth && typeof eth === 'object') {
+    add('eth-high', 'eth', 'ETH HIGH', eth.high, eth.complete);
+    add('eth-low', 'eth', 'ETH LOW', eth.low, eth.complete);
+    add('eth-mid', 'eth', 'ETH MID', eth.mid, eth.complete);
+    add('onvpoc', 'eth', 'ONVPOC', eth.poc, eth.complete);
+  }
+  if (fullVwap && typeof fullVwap === 'object') {
+    add('full-vwap', 'full', 'FULL VWAP', fullVwap.value, fullVwap.complete);
+  }
+  if (rth && typeof rth === 'object') {
+    add('rth-open', 'rth', 'RTH OPEN', rth.open, rth.complete);
+    add('rth-high', 'rth', 'RTH HIGH', rth.high, rth.complete);
+    add('rth-low', 'rth', 'RTH LOW', rth.low, rth.complete);
+    add('rth-mid', 'rth', 'RTH MID', rth.mid, rth.complete);
+    add('rth-close', 'rth', 'RTH CLOSE', rth.close, rth.complete);
+    add('rth-vwap', 'rth', 'RTH VWAP', rth.vwap, rth.complete);
+    add('ibh', 'ib', 'IBH', rth.ibh, rth.complete);
+    add('ibl', 'ib', 'IBL', rth.ibl, rth.complete);
+    const range = Number(rth.ibRange);
+    if (rth.ibRange !== null && rth.ibRange !== undefined && Number.isFinite(range) && range > 0) {
+      add('ib-2x-high', 'ib', '2xIBH', rth.ibHigh2x, rth.complete);
+      add('ib-2x-low', 'ib', '2xIBL', rth.ibLow2x, rth.complete);
+    }
+  }
+  return layoutLabelEntries(entries, heightNum, minGap, margin);
+}
+
+/**
+ * Group consecutive chart bars into ETH/RTH/Closed session bands.
+ * Returned indices reference the ascending bar-time array provided.
+ */
+export function sessionBandsFromTimes(barTimes) {
+  if (!Array.isArray(barTimes) || barTimes.length === 0) return [];
+  const times = barTimes
+    .map((time) => Number(time))
+    .filter((time) => Number.isFinite(time) && time > 0)
+    .sort((a, b) => a - b);
+  const bands = [];
+  for (let i = 0; i < times.length; i += 1) {
+    const session = sessionForEpoch(times[i]);
+    if (session.key !== 'eth' && session.key !== 'rth' && session.key !== 'closed') continue;
+    const last = bands[bands.length - 1];
+    if (last && last.kind === session.key) {
+      last.endIndex = i;
+      last.lastTime = times[i];
+    } else {
+      bands.push({
+        kind: session.key,
+        startIndex: i,
+        endIndex: i,
+        firstTime: times[i],
+        lastTime: times[i],
+      });
+    }
+  }
+  return bands;
+}
+
+/**
+ * Align a minute-resolution RTH VWAP curve to chart bars, clipped to one RTH
+ * session. Each bar samples the latest VWAP point inside that bar (by bar end),
+ * carrying the cumulative value forward across quiet bars.
+ */
+export function buildVwapSeries({
+  points,
+  barTimes,
+  barPeriodSec = 60,
+  sessionStartMs,
+  sessionEndMs,
+}) {
+  if (!Array.isArray(points) || points.length === 0) return [];
+  if (!Array.isArray(barTimes) || barTimes.length === 0) return [];
+  const period =
+    Number.isFinite(Number(barPeriodSec)) && Number(barPeriodSec) > 0 ? Math.floor(Number(barPeriodSec)) : 60;
+  const cleanPoints = points
+    .map((point) => ({ time: Number(point && point.time), value: Number(point && point.value) }))
+    .filter((point) => Number.isFinite(point.time) && Number.isFinite(point.value))
+    .sort((a, b) => a.time - b.time);
+  if (cleanPoints.length === 0) return [];
+  const times = barTimes
+    .map((time) => Number(time))
+    .filter((time) => Number.isFinite(time))
+    .sort((a, b) => a - b);
+  if (times.length === 0) return [];
+
+  const startSec = Number.isFinite(Number(sessionStartMs))
+    ? Math.floor(Number(sessionStartMs) / 1000)
+    : null;
+  const endSec = Number.isFinite(Number(sessionEndMs))
+    ? Math.floor(Number(sessionEndMs) / 1000)
+    : null;
+
+  const data = [];
+  let pointIndex = -1;
+  for (const time of times) {
+    if (startSec !== null && time < startSec) continue;
+    if (endSec !== null && time >= endSec) continue;
+    const sampleUntil = time + period - 1;
+    while (pointIndex + 1 < cleanPoints.length && cleanPoints[pointIndex + 1].time <= sampleUntil) {
+      pointIndex += 1;
+    }
+    if (pointIndex >= 0) data.push({ time, value: cleanPoints[pointIndex].value });
+  }
+  return data;
 }
 
 /**

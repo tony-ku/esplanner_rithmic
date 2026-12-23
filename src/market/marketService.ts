@@ -2,6 +2,8 @@
 import {
   getMarketSessionContext,
   listProfileSessionsBetween,
+  previousRthBefore,
+  studyRthSessionForContext,
   type MarketSessionContext,
   type SessionWindow,
 } from '../domain/valueArea.js';
@@ -648,6 +650,13 @@ export class MarketService {
       (nowSec - Math.max(1, this.options.historyHours) * 3600) * 1000;
     const byKey = new Map<string, SessionWindow>();
     if (context.previous) byKey.set(context.previous.sessionKey, context.previous);
+    // The conditional-probability study always needs the previous RTH day,
+    // including Mondays/after weekends when it falls outside HISTORY_HOURS.
+    const studyRth = studyRthSessionForContext(context);
+    const previousRth = studyRth ? previousRthBefore(studyRth) : null;
+    if (previousRth && previousRth.sessionEndMs <= referenceNowMs) {
+      byKey.set(previousRth.sessionKey, previousRth);
+    }
     for (const session of listProfileSessionsBetween(historyFromMs, referenceNowMs)) {
       if (context.active && session.sessionKey === context.active.sessionKey) continue;
       if (session.sessionEndMs > referenceNowMs) continue;

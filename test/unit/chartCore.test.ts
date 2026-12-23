@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildQuoteView,
   buildVpocStepSeries,
+  buildVwapSeries,
   computeChange,
   describePreviousValueArea,
   describeValueArea,
@@ -12,10 +13,13 @@ import {
   formatPriceValue,
   formatSignedPrice,
   formatVolume,
+  layoutLabelEntries,
   mapStatus,
+  planSessionLevelLabels,
   planValueAreaLabels,
   planValueAreaOverlayLabels,
   planVpocExtension,
+  sessionBandsFromTimes,
   sessionForEpoch,
 } from '../../public/chart-core.js';
 
@@ -33,14 +37,19 @@ test('formatCT renders America/Chicago time across DST', () => {
   assert.equal(formatCTDateTime(Number.NaN), '—');
 });
 
-test('sessionForEpoch classifies CT day, break and overnight windows', () => {
+test('sessionForEpoch classifies ETH, RTH, break and weekend windows in CT', () => {
   const ct = (iso: string) => Date.parse(iso) / 1000;
   assert.deepEqual(sessionForEpoch(ct('2026-01-15T14:30:00Z')), { key: 'rth', label: 'RTH · Day Session' });
   assert.deepEqual(sessionForEpoch(ct('2026-01-15T21:59:00Z')), { key: 'rth', label: 'RTH · Day Session' });
   assert.deepEqual(sessionForEpoch(ct('2026-01-15T22:00:00Z')), { key: 'closed', label: 'Closed · Globex Break' });
   assert.deepEqual(sessionForEpoch(ct('2026-01-15T22:59:00Z')), { key: 'closed', label: 'Closed · Globex Break' });
-  assert.deepEqual(sessionForEpoch(ct('2026-01-15T23:00:00Z')), { key: 'on', label: 'ON · Evening / Overnight' });
-  assert.deepEqual(sessionForEpoch(ct('2026-01-15T14:29:00Z')), { key: 'on', label: 'ON · Evening / Overnight' });
+  assert.deepEqual(sessionForEpoch(ct('2026-01-15T23:00:00Z')), { key: 'eth', label: 'ETH · Overnight' });
+  assert.deepEqual(sessionForEpoch(ct('2026-01-15T14:29:00Z')), { key: 'eth', label: 'ETH · Overnight' });
+  // Friday after 16:00 CT and all day Saturday are closed; Sunday 17:00 CT starts ETH.
+  assert.deepEqual(sessionForEpoch(ct('2026-01-16T22:00:00Z')), { key: 'closed', label: 'Closed · Weekend' });
+  assert.deepEqual(sessionForEpoch(ct('2026-01-17T18:00:00Z')), { key: 'closed', label: 'Closed · Weekend' });
+  assert.deepEqual(sessionForEpoch(ct('2026-01-18T22:59:00Z')), { key: 'closed', label: 'Closed · Weekend' });
+  assert.deepEqual(sessionForEpoch(ct('2026-01-18T23:00:00Z')), { key: 'eth', label: 'ETH · Overnight' });
   assert.deepEqual(sessionForEpoch(undefined), { key: 'unknown', label: '—' });
 });
 
@@ -179,6 +188,166 @@ test('planValueAreaOverlayLabels combines current VAH/VAL with previous VPOC/VAH
     precision: 2,
   });
   assert.deepEqual(hidden.map((l) => l.text), ['prev VPOC 7000.00']);
+});
+
+test('planSessionLevelLabels formats ETH, Full VWAP, RTH and IB labels with collision handling and hidden off-range values', () => {
+  const sessionLevels = {
+    eth: {
+      complete: true,
+      high: 7010,
+      low: 6990,
+      mid: 7000,
+      poc: 7002,
+    },
+    rth: {
+      complete: false,
+      open: 7001,
+      high: 7012,
+      low: 6998,
+      mid: 7005,
+      close: 7011,
+      vwap: 7006.5,
+      ibh: 7008,
+      ibl: 6999,
+      ibRange: 9,
+      ibHigh2x: 7017,
+      ibLow2x: 6970,
+    },
+    fullVwap: { complete: true, value: 7004.25 },
+  };
+  // Price coordinate: map price directly to y = 500 - (price - 6980) * 10 (some off-scale).
+  const priceToY = (price: number) => 500 - (price - 6980) * 10;
+  const labels = planSessionLevelLabels({
+    ...sessionLevels,
+    priceToY,
+    height: 500,
+    precision: 2,
+  });
+  const texts = labels.map((label: any) => label.text);
+  assert.ok(texts.includes('ETH HIGH 7010.00'));
+  assert.ok(texts.includes('ETH LOW 6990.00'));
+  assert.ok(texts.includes('ETH MID 7000.00'));
+  assert.ok(texts.includes('ONVPOC 7002.00'));
+  assert.ok(texts.includes('FULL VWAP 7004.25'));
+  assert.ok(texts.includes('RTH OPEN 7001.00*'));
+  assert.ok(texts.includes('RTH HIGH 7012.00*'));
+  assert.ok(texts.includes('RTH LOW 6998.00*'));
+  assert.ok(texts.includes('RTH MID 7005.00*'));
+  assert.ok(texts.includes('RTH CLOSE 7011.00*'));
+  assert.ok(texts.includes('RTH VWAP 7006.50*'));
+  assert.ok(texts.includes('IBH 7008.00*'));
+  assert.ok(texts.includes('IBL 6999.00*'));
+  assert.ok(texts.includes('2xIBH 7017.00*'));
+  // 6970 maps to y=600, outside the 500px chart.
+  assert.ok(!texts.includes('2xIBL 6970.00*'));
+  // Collision-nudged labels stay separated.
+  for (let i = 1; i < labels.length; i += 1) {
+    assert.ok(labels[i].y - labels[i - 1].y >= 14 - 0.11);
+  }
+  const groups = new Set(labels.map((label: any) => label.group));
+  assert.ok(groups.has('eth'));
+  assert.ok(groups.has('rth'));
+  assert.ok(groups.has('full'));
+  assert.ok(groups.has('ib'));
+
+  // Zero-range IB hides the 2x labels; RTH null hides all RTH/IB labels during ETH.
+  const zeroRange = planSessionLevelLabels({
+    rth: { ...sessionLevels.rth, ibRange: 0, ibHigh2x: 7008, ibLow2x: 6999 },
+    priceToY,
+    height: 500,
+  });
+  assert.ok(!zeroRange.some((label: any) => label.kind.startsWith('ib-2x')));
+  const ethOnly = planSessionLevelLabels({
+    eth: sessionLevels.eth,
+    fullVwap: sessionLevels.fullVwap,
+    rth: null,
+    priceToY,
+    height: 500,
+  });
+  assert.ok(ethOnly.every((label: any) => !label.kind.startsWith('rth-') && label.group !== 'ib'));
+
+  // Merged layout keeps session labels clear of existing VAH/VAL labels.
+  const merged = layoutLabelEntries(
+    [
+      { kind: 'vah', group: null, price: 7010, y: 300, text: 'VAH 7010.00' },
+      ...labels,
+    ],
+    500,
+    14,
+    4,
+  );
+  for (let i = 1; i < merged.length; i += 1) {
+    assert.ok(merged[i].y - merged[i - 1].y >= 14 - 0.11);
+  }
+});
+
+test('sessionBandsFromTimes groups consecutive bars into ETH/RTH/Closed bands', () => {
+  const at = (iso: string) => Date.parse(iso) / 1000;
+  const times = [
+    at('2026-01-15T14:28:00Z'), // 08:28 CT ETH
+    at('2026-01-15T14:29:00Z'), // 08:29 CT ETH
+    at('2026-01-15T14:30:00Z'), // 08:30 CT RTH
+    at('2026-01-15T14:31:00Z'), // 08:31 CT RTH
+    at('2026-01-15T22:00:00Z'), // 16:00 CT closed
+    at('2026-01-15T23:00:00Z'), // 17:00 CT ETH
+  ];
+  const bands = sessionBandsFromTimes(times);
+  assert.deepEqual(
+    bands.map((band: any) => ({ kind: band.kind, first: band.firstTime, last: band.lastTime })),
+    [
+      { kind: 'eth', first: times[0], last: times[1] },
+      { kind: 'rth', first: times[2], last: times[3] },
+      { kind: 'closed', first: times[4], last: times[4] },
+      { kind: 'eth', first: times[5], last: times[5] },
+    ],
+  );
+  assert.deepEqual(sessionBandsFromTimes([]), []);
+});
+
+test('buildVwapSeries aligns minute RTH VWAP points to bars, clips to session and carries quiet bars', () => {
+  const sessionStart = Date.UTC(2026, 1, 17, 14, 30, 0);
+  const sessionEnd = Date.UTC(2026, 1, 17, 22, 0, 0);
+  const s = sessionStart / 1000;
+  const points = [
+    { time: s + 15, value: 7000.5 },
+    { time: s + 60, value: 7001 },
+    { time: s + 125, value: 7002 },
+  ];
+  const bars = [s - 60, s, s + 60, s + 120, s + 180, sessionEnd / 1000];
+  assert.deepEqual(
+    buildVwapSeries({
+      points,
+      barTimes: bars,
+      barPeriodSec: 60,
+      sessionStartMs: sessionStart,
+      sessionEndMs: sessionEnd,
+    }),
+    [
+      { time: s, value: 7000.5 },
+      { time: s + 60, value: 7001 },
+      { time: s + 120, value: 7002 },
+      { time: s + 180, value: 7002 },
+    ],
+  );
+
+  // With 5-minute bars, each bar samples the last point up to the end of that bar.
+  const fiveMinute = buildVwapSeries({
+    points: [
+      { time: s, value: 7000 },
+      { time: s + 240, value: 7010 },
+      { time: s + 300, value: 7020 },
+    ],
+    barTimes: [s, s + 300],
+    barPeriodSec: 300,
+    sessionStartMs: sessionStart,
+    sessionEndMs: sessionEnd,
+  });
+  assert.deepEqual(fiveMinute, [
+    { time: s, value: 7010 },
+    { time: s + 300, value: 7020 },
+  ]);
+  assert.deepEqual(buildVwapSeries({ points: [], barTimes: bars }), []);
+  assert.deepEqual(buildVwapSeries({ points, barTimes: [] }), []);
 });
 
 test('buildVpocStepSeries carries VPOC forward in step data, collapses intra-bar changes and clips to session', () => {

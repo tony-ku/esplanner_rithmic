@@ -30,6 +30,7 @@
     </select>
     <button id="settings-toggle" class="toolbar-button" type="button" aria-expanded="false" aria-controls="settings-panel">Settings</button>
     <button id="mbo-toggle" class="toolbar-button" type="button" aria-expanded="false" aria-controls="mbo-panel">MBO Ladder</button>
+    <button id="prob-toggle" class="toolbar-button" type="button" aria-expanded="false" aria-controls="prob-panel" hidden>Conditional Probabilities</button>
     <span id="mode-status" class="mode-status" aria-live="polite"></span>
   </div>
 
@@ -120,6 +121,16 @@
     <div class="mbo-legend">ABS absorb · FILL consumed · PULL cancelled · REFILL replenished · WALL large order · chips: FIFO if ≤6 orders, else largest resting orders</div>
     <div id="mbo-ladder" class="mbo-ladder" aria-live="off"></div>
     <div class="mbo-note">Read-only Depth-by-Order. Resting stop orders are not published in MBO.</div>
+  </aside>
+
+  <aside id="prob-panel" class="prob-panel" hidden aria-label="Conditional probabilities">
+    <div class="settings-header">
+      <strong>Conditional Probabilities</strong>
+      <button id="prob-close" class="toolbar-button" type="button" aria-label="Close conditional probabilities">Close</button>
+    </div>
+    <div id="prob-status" class="prob-status" aria-live="polite"></div>
+    <div id="prob-body" class="prob-body"></div>
+    <div class="prob-note">RTH-only touch study · IB levels count after 09:30 CT · historical touch frequencies are descriptive, not trading advice.</div>
   </aside>
 
   <script type="module" src="/app.js"></script>

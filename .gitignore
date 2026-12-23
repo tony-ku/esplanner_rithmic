@@ -6,6 +6,8 @@ dist/
 *.log
 logs/
 data/
+# Local conditional-probability report (user-supplied; never commit)
+docs/conditional_probabilities.md
 coverage/
 .DS_Store
 Thumbs.db

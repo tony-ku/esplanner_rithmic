@@ -146,6 +146,172 @@ export interface ValueAreaLevel {
   volume: number;
 }
 
+export type ActiveTradingSessionKind = 'eth' | 'rth' | 'closed';
+
+/** ETH/overnight session levels (17:00-08:30 CT). */
+export interface EthSessionLevelsSnapshot {
+  sessionKey: string;
+  sessionDate: string;
+  sessionStartMs: number;
+  sessionEndMs: number;
+  active: boolean;
+  complete: boolean;
+  source: ValueAreaSource;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  mid: number | null;
+  /** Overnight volume point of control (ONVPOC). */
+  poc: number | null;
+  /** Overnight 70% value-area boundaries from the session profile. */
+  vah: number | null;
+  val: number | null;
+  volume: number;
+}
+
+/** RTH/day session levels (08:30-16:00 CT), including Initial Balance. */
+export interface RthSessionLevelsSnapshot {
+  sessionKey: string;
+  sessionDate: string;
+  sessionStartMs: number;
+  sessionEndMs: number;
+  active: boolean;
+  complete: boolean;
+  source: ValueAreaSource;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  mid: number | null;
+  close: number | null;
+  vwap: number | null;
+  volume: number;
+  ibh: number | null;
+  ibl: number | null;
+  ibMid: number | null;
+  ibRange: number | null;
+  /** IBH + 0.5 * IB range. */
+  ibHigh15x: number | null;
+  /** IBL - 0.5 * IB range. */
+  ibLow15x: number | null;
+  /** IBH + IB range (one IB range above IBH). */
+  ibHigh2x: number | null;
+  /** IBL - IB range (one IB range below IBL). */
+  ibLow2x: number | null;
+  ibStartMs: number;
+  ibEndMs: number;
+}
+
+export type RthStudyPhase = 'pre' | 'live' | 'post';
+export type RthOpenRegime = 'gap_up' | 'gap_down' | 'in_value' | 'out_value';
+
+export type RthStudyTargetKey =
+  | 'ethOpen'
+  | 'ethHigh'
+  | 'ethLow'
+  | 'ethMid'
+  | 'ethPoc'
+  | 'ethVah'
+  | 'ethVal'
+  | 'ibHigh'
+  | 'ibLow'
+  | 'ibMid'
+  | 'ibHigh15x'
+  | 'ibLow15x'
+  | 'ibHigh2x'
+  | 'ibLow2x'
+  | 'prevRthOpen'
+  | 'prevRthHigh'
+  | 'prevRthLow'
+  | 'prevRthClose'
+  | 'prevRthMid'
+  | 'prevRthPoc'
+  | 'prevRthVah'
+  | 'prevRthVal';
+
+export interface RthStudyReferenceLevels {
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  mid: number | null;
+  close: number | null;
+  poc: number | null;
+  vah: number | null;
+  val: number | null;
+}
+
+export interface RthStudyIbLevels {
+  high: number | null;
+  low: number | null;
+  mid: number | null;
+  high15x: number | null;
+  low15x: number | null;
+  high2x: number | null;
+  low2x: number | null;
+}
+
+export interface RthStudyRange {
+  rthOpen: number | null;
+  rthHigh: number | null;
+  rthLow: number | null;
+  postIbHigh: number | null;
+  postIbLow: number | null;
+}
+
+/** RTH-only touch study for the conditional-probabilities panel and chart labels. */
+export interface RthStudySnapshot {
+  phase: RthStudyPhase;
+  rthSessionKey: string | null;
+  rthSessionDate: string | null;
+  rthStartMs: number | null;
+  ibEndMs: number | null;
+  rthEndMs: number | null;
+  regime: RthOpenRegime | null;
+  eth: RthStudyReferenceLevels | null;
+  ib: RthStudyIbLevels | null;
+  prevRth: RthStudyReferenceLevels | null;
+  range: RthStudyRange;
+  touched: Record<RthStudyTargetKey, boolean>;
+}
+
+/** Full-session VWAP anchored at the 17:00 ETH open and running through 16:00 RTH close. */
+export interface FullSessionVwapSnapshot {
+  sessionDate: string;
+  sessionStartMs: number;
+  sessionEndMs: number;
+  value: number | null;
+  volume: number;
+  complete: boolean;
+  source: ValueAreaSource;
+  ethSessionKey: string | null;
+  rthSessionKey: string | null;
+}
+
+export interface RthVwapPoint {
+  /** Minute open time, UTC epoch seconds. */
+  time: number;
+  value: number;
+}
+
+export interface RthVwapSeries {
+  sessionKey: string;
+  sessionDate: string;
+  sessionStartMs: number;
+  sessionEndMs: number;
+  active: boolean;
+  points: RthVwapPoint[];
+}
+
+/** Session-derived ETH/RTH levels for the normal candle chart. */
+export interface SessionLevelsSnapshot {
+  activeKind: ActiveTradingSessionKind;
+  eth: EthSessionLevelsSnapshot | null;
+  rth: RthSessionLevelsSnapshot | null;
+  fullVwap: FullSessionVwapSnapshot | null;
+  /** Cumulative day-session VWAP curves for every loaded RTH session. */
+  rthVwapSeries: RthVwapSeries[];
+  serverTime: number;
+}
+
 /** Per-price split volume cell used by footprint charts and TPO profiles. */
 export interface FootprintPriceCell {
   price: number;
@@ -437,6 +603,10 @@ export interface PublicState {
   previousValueArea?: PreviousValueAreaSnapshot;
   /** All loaded session profiles (older, previous, and active) for per-session chart overlays. */
   sessionProfiles?: ValueAreaSessionProfile[];
+  /** ETH/RTH session levels, Initial Balance, Full VWAP and historical RTH VWAP curves. */
+  sessionLevels?: SessionLevelsSnapshot;
+  /** RTH-only touch study used by the conditional-probabilities panel and level strike-through. */
+  rthStudy?: RthStudySnapshot;
   status: ProviderStatus;
   /** MBO/DBO book status summary (the full order book is served via /api/mbo and WS mbo messages). */
   mbo?: MboStatus;

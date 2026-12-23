@@ -138,6 +138,10 @@ export class MarketState {
     return this.profileEngine?.getSessionProfiles() ?? [];
   }
 
+  getRthStudy() {
+    return this.profileEngine?.getRthStudy(this.now());
+  }
+
   addProfileTrade(trade: Trade): FootprintMinute | undefined {
     if (!this.profileEngine || trade.isSnapshot) return undefined;
     const result = this.profileEngine.addTrade(
@@ -442,7 +446,11 @@ export class MarketState {
     if (this.profileEngine) state.valueAreaLevels = this.profileEngine.getLevels();
     const previousValueArea = this.profileEngine?.getPreviousValueArea();
     if (previousValueArea) state.previousValueArea = previousValueArea;
-    if (this.profileEngine) state.sessionProfiles = this.profileEngine.getSessionProfiles();
+    if (this.profileEngine) {
+      state.sessionProfiles = this.profileEngine.getSessionProfiles();
+      state.sessionLevels = this.profileEngine.getSessionLevels(this.now());
+      state.rthStudy = this.profileEngine.getRthStudy(this.now());
+    }
     state.mbo = this.getMboStatus();
     return state;
   }

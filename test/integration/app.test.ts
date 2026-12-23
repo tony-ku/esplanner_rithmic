@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { createApp, type AppInstance } from '../../src/app.js';
@@ -19,13 +22,66 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
   const nowMs = Date.UTC(2026, 11, 16, 16, 0, 5);
   const sessionStartSec = Date.UTC(2026, 11, 16, 14, 30, 0) / 1000;
   const prevSessionStartSec = Date.UTC(2026, 11, 15, 23, 0, 0) / 1000; // Tue 17:00 CT evening
+  const prevRthStartSec = Date.UTC(2026, 11, 15, 14, 30, 0) / 1000; // Tue 08:30 CT RTH
   const cutoffSec = Math.floor(nowMs / 1000);
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rithmic-probabilities-'));
+  const fixturePath = path.join(fixtureDir, 'conditional_probabilities.md');
+  fs.writeFileSync(
+    fixturePath,
+    [
+      '# Opening statistics: touch rates (conditional on open bucket)',
+      '',
+      '**Sample:** test fixture.',
+      '',
+      '## Section 1 — P(touch | open bucket)',
+      '',
+      '| Label | HOR (n=2) | LOR (n=2) | HIR (n=2) | LIR (n=2) |',
+      '|---|---|---|---|---|',
+      '| IBH | 50% (1) | 50% (1) | 50% (1) | 50% (1) |',
+      '| IBH or IBL | 75% (3) | 75% (3) | 75% (3) | 75% (3) |',
+      '| ONH & ONL | 10% (1) | 10% (1) | 10% (1) | 10% (1) |',
+      '',
+      '## Section 2 — Level hit probabilities',
+      '',
+      '| CAT | LEVEL | In Value | Out Value | Gap Up | Gap Down |',
+      '|---|---|---|---|---|---|',
+      '| ETH | Overnight High | 70% | 70% | 80% | 40% |',
+      '| IB | IB High | 60% | 60% | 60% | 60% |',
+      '| PREV_RTH | Previous RTH Close | 50% | 50% | 50% | 50% |',
+    ].join('\n'),
+  );
   const currentMinuteStart = Math.floor(cutoffSec / 60) * 60;
   const nativeEndSec = currentMinuteStart;
 
   const server = new FakeRithmicServer({
     historyFrames: (_request, id) => [{ user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] }],
     volumeProfileFrames: (request, id) => {
+      if (request.start_index === prevRthStartSec) {
+        return [
+          {
+            user_msg: [id],
+            rq_handler_rp_code: ['0'],
+            rp_code: [],
+            symbol: 'ESH7',
+            exchange: 'CME',
+            period: '1',
+            marker: prevRthStartSec + 60,
+            num_trades: 2,
+            volume: 15,
+            bid_volume: 8,
+            ask_volume: 7,
+            open_price: 6980,
+            high_price: 6985,
+            low_price: 6975,
+            close_price: 6982,
+            profile_price: [6980],
+            profile_no_aggressor_volume_64: [0],
+            profile_bid_volume_64: [8],
+            profile_ask_volume_64: [7],
+          },
+          { user_msg: [id], rq_handler_rp_code: [], rp_code: ['0'] },
+        ];
+      }
       if (request.start_index === prevSessionStartSec) {
         return [
           {
@@ -172,7 +228,14 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
     topBookLevels: 5,
     maxBars: 5000,
   };
-  const instance = createApp({ config, provider, logger, now: () => nowMs, sleep: async () => undefined });
+  const instance = createApp({
+    config,
+    provider,
+    logger,
+    now: () => nowMs,
+    sleep: async () => undefined,
+    conditionalProbabilitiesFile: fixturePath,
+  });
   let ws: WebSocket | undefined;
   t.after(async () => {
     try {
@@ -182,6 +245,7 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
     }
     await instance.stop();
     await server.close();
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
   await instance.start();
   const port = (instance.httpServer.address() as AddressInfo).port;
@@ -226,14 +290,125 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
   assert.deepEqual(snapshotBody.valueArea.vpocHistory, [{ timeMs: sessionStartSec * 1000, price: 7000 }]);
   assert.deepEqual(snapshotBody.valueAreaLevels, levelsBody.levels);
   assert.equal(snapshotBody.previousValueArea.vpoc, 6995);
-  assert.equal(snapshotBody.sessionProfiles.length, 2);
-  assert.equal(snapshotBody.sessionProfiles[0].sessionKind, 'evening');
-  assert.equal(snapshotBody.sessionProfiles[0].previous, true);
-  assert.equal(snapshotBody.sessionProfiles[0].vpoc, 6995);
-  assert.equal(snapshotBody.sessionProfiles[1].sessionKind, 'rth');
-  assert.equal(snapshotBody.sessionProfiles[1].active, true);
-  assert.equal(snapshotBody.sessionProfiles[1].vpoc, 7000);
-  assert.equal(snapshotBody.sessionProfiles[1].levels.length, 4);
+  assert.equal(snapshotBody.sessionProfiles.length, 3);
+  assert.equal(snapshotBody.sessionProfiles[0].sessionKind, 'rth');
+  assert.equal(snapshotBody.sessionProfiles[0].sessionDate, '2026-12-15');
+  assert.equal(snapshotBody.sessionProfiles[0].previous, false);
+  assert.equal(snapshotBody.sessionProfiles[0].vpoc, 6980);
+  assert.equal(snapshotBody.sessionProfiles[1].sessionKind, 'evening');
+  assert.equal(snapshotBody.sessionProfiles[1].previous, true);
+  assert.equal(snapshotBody.sessionProfiles[1].vpoc, 6995);
+  assert.equal(snapshotBody.sessionProfiles[2].sessionKind, 'rth');
+  assert.equal(snapshotBody.sessionProfiles[2].active, true);
+  assert.equal(snapshotBody.sessionProfiles[2].vpoc, 7000);
+  assert.equal(snapshotBody.sessionProfiles[2].levels.length, 4);
+
+  const sessionLevels = snapshotBody.sessionLevels;
+  assert.equal(sessionLevels.activeKind, 'rth');
+  assert.equal(sessionLevels.eth.sessionDate, '2026-12-15');
+  assert.equal(sessionLevels.eth.open, 6995);
+  assert.equal(sessionLevels.eth.high, 6995);
+  assert.equal(sessionLevels.eth.low, 6995);
+  assert.equal(sessionLevels.eth.mid, 6995);
+  assert.equal(sessionLevels.eth.poc, 6995);
+  assert.equal(sessionLevels.eth.vah, 6995);
+  assert.equal(sessionLevels.eth.val, 6995);
+  assert.equal(sessionLevels.eth.active, false);
+  assert.equal(sessionLevels.rth.sessionDate, '2026-12-16');
+  assert.equal(sessionLevels.rth.active, true);
+  assert.equal(sessionLevels.rth.open, 7000);
+  assert.equal(sessionLevels.rth.high, 7002);
+  assert.equal(sessionLevels.rth.low, 7000);
+  assert.equal(sessionLevels.rth.mid, 7001);
+  assert.equal(sessionLevels.rth.close, 7002);
+  assert.equal(sessionLevels.rth.ibh, 7000.5);
+  assert.equal(sessionLevels.rth.ibl, 7000);
+  assert.equal(sessionLevels.rth.ibMid, 7000.25);
+  assert.equal(sessionLevels.rth.ibRange, 0.5);
+  assert.equal(sessionLevels.rth.ibHigh15x, 7000.75);
+  assert.equal(sessionLevels.rth.ibLow15x, 6999.75);
+  assert.equal(sessionLevels.rth.ibHigh2x, 7001);
+  assert.equal(sessionLevels.rth.ibLow2x, 6999.5);
+  assert.equal(sessionLevels.rth.ibEndMs, Date.UTC(2026, 11, 16, 15, 30, 0)); // 09:30 CT
+  assert.ok(Math.abs(sessionLevels.rth.vwap - 147014 / 21) < 1e-9);
+  assert.equal(sessionLevels.rth.complete, true);
+  assert.equal(sessionLevels.fullVwap.complete, true);
+  assert.ok(Math.abs(sessionLevels.fullVwap.value - 230954 / 33) < 1e-9);
+  assert.equal(sessionLevels.fullVwap.sessionStartMs, prevSessionStartSec * 1000);
+  assert.equal(sessionLevels.fullVwap.sessionEndMs, Date.UTC(2026, 11, 16, 22, 0, 0));
+  assert.equal(sessionLevels.rthVwapSeries.length, 2);
+  const activeSeries = sessionLevels.rthVwapSeries.find((series: any) => series.active);
+  assert.equal(activeSeries?.sessionKey, 'rth:2026-12-16');
+  assert.equal(activeSeries?.points.length, 2);
+  assert.ok(Math.abs(activeSeries.points[1].value - 147014 / 21) < 1e-9);
+
+  const rthStudy = snapshotBody.rthStudy;
+  assert.equal(rthStudy.phase, 'live');
+  assert.equal(rthStudy.rthSessionDate, '2026-12-16');
+  assert.equal(rthStudy.regime, 'gap_up');
+  assert.deepEqual(rthStudy.prevRth, {
+    open: 6980,
+    high: 6985,
+    low: 6975,
+    mid: 6980,
+    close: 6982,
+    poc: 6980,
+    vah: 6980,
+    val: 6980,
+  });
+  assert.equal(rthStudy.eth.open, 6995);
+  assert.equal(rthStudy.eth.vah, 6995);
+  assert.equal(rthStudy.ib.high, 7000.5);
+  assert.equal(rthStudy.ib.low, 7000);
+  assert.equal(rthStudy.ib.mid, 7000.25);
+  assert.equal(rthStudy.ib.high15x, 7000.75);
+  assert.equal(rthStudy.ib.low15x, 6999.75);
+  assert.equal(rthStudy.range.rthOpen, 7000);
+  assert.equal(rthStudy.range.rthHigh, 7002);
+  assert.equal(rthStudy.range.rthLow, 7000);
+  assert.equal(rthStudy.range.postIbHigh, 7002);
+  assert.equal(rthStudy.range.postIbLow, 7001);
+  // Hit/exceed in RTH: upper targets are already crossed by the live 7002 print;
+  // mid targets below the RTH range require trade-through and stay uncrossed.
+  assert.equal(rthStudy.touched.ibHigh, true);
+  assert.equal(rthStudy.touched.ibLow, false);
+  assert.equal(rthStudy.touched.ibHigh15x, true);
+  assert.equal(rthStudy.touched.ibLow15x, false);
+  assert.equal(rthStudy.touched.ibHigh2x, true);
+  assert.equal(rthStudy.touched.ibLow2x, false);
+  assert.equal(rthStudy.touched.ethHigh, true);
+  assert.equal(rthStudy.touched.ethLow, false);
+  assert.equal(rthStudy.touched.ethMid, false);
+  assert.equal(rthStudy.touched.ethPoc, false);
+  assert.equal(rthStudy.touched.prevRthHigh, true);
+  assert.equal(rthStudy.touched.prevRthClose, false);
+
+  const probsBody = (await (await fetch(`http://127.0.0.1:${port}/api/conditional-probabilities`)).json()) as any;
+  assert.equal(probsBody.available, true);
+  assert.equal(probsBody.report.title, 'Opening statistics: touch rates (conditional on open bucket)');
+  const firstTable = probsBody.report.blocks.find((block: any) => block.type === 'table')?.table;
+  const secondTable = probsBody.report.blocks.filter((block: any) => block.type === 'table')[1]?.table;
+  assert.equal(firstTable.kind, 'touch-by-open-bucket');
+  assert.deepEqual(
+    firstTable.rows.map((row: any) => [row.cells[0], row.targetKeys, row.hitMode]),
+    [
+      ['IBH', ['ibHigh'], 'single'],
+      ['IBH or IBL', ['ibHigh', 'ibLow'], 'or'],
+      ['ONH & ONL', ['ethHigh', 'ethLow'], 'and'],
+    ],
+  );
+  assert.equal(secondTable.kind, 'level-hit-by-regime');
+  assert.deepEqual(secondTable.headerRegimeKeys, [null, null, 'in_value', 'out_value', 'gap_up', 'gap_down']);
+  assert.deepEqual(
+    secondTable.rows.map((row: any) => [row.cells[1], row.targetKeys, row.hitMode]),
+    [
+      ['Overnight High', ['ethHigh'], 'single'],
+      ['IB High', ['ibHigh'], 'single'],
+      ['Previous RTH Close', ['prevRthClose'], 'single'],
+    ],
+  );
+  assert.equal(probsBody.rthStudy.regime, 'gap_up');
+  assert.equal(probsBody.rthStudy.touched.ibHigh, true);
 
   ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
   const wsMessages: any[] = [];
@@ -265,6 +440,11 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
   ]);
   assert.equal(initial.snapshot.previousValueArea.vpoc, 6995);
   assert.equal(initial.snapshot.valueAreaLevels.length, 4);
+  assert.equal(initial.snapshot.sessionLevels.rth.high, 7002);
+  assert.equal(initial.snapshot.sessionLevels.rth.ibh, 7000.5);
+  assert.equal(initial.snapshot.sessionLevels.fullVwap.complete, true);
+  assert.equal(initial.snapshot.rthStudy.phase, 'live');
+  assert.equal(initial.snapshot.rthStudy.touched.ibHigh, true);
 
   // Live trade pushes 7002 to 12 contracts -> new VPOC immediately.
   server.pushTicker('LastTrade', {
@@ -294,6 +474,20 @@ test('full app: RTH volume profile seed, live VPOC updates, REST and WS valueAre
     volume: 12,
   });
   assert.equal(updated.state.previousValueArea.vpoc, 6995);
+  assert.equal(updated.state.sessionLevels.rth.high, 7002);
+  assert.equal(updated.state.sessionLevels.rth.ibh, 7000.5);
+  assert.equal(updated.state.sessionLevels.rth.ibRange, 0.5);
+  assert.ok(Math.abs(updated.state.sessionLevels.rth.vwap - 203030 / 29) < 1e-9);
+  assert.ok(Math.abs(updated.state.sessionLevels.fullVwap.value - 286970 / 41) < 1e-9);
+  assert.ok(
+    Math.abs(
+      updated.state.sessionLevels.rthVwapSeries.find((series: any) => series.active).points.at(-1).value -
+        203030 / 29,
+    ) < 1e-9,
+  );
+  assert.equal(updated.state.rthStudy.regime, 'gap_up');
+  assert.equal(updated.state.rthStudy.touched.ibHigh, true);
+  assert.equal(updated.state.rthStudy.touched.ibLow, false);
   ws.close();
 });
 

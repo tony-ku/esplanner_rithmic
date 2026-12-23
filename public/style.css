@@ -471,6 +471,143 @@ header h1 #exchange {
   .mbo-panel { top: 86px; right: 8px; }
 }
 
+/* ---------- Conditional probabilities ---------- */
+.prob-panel {
+  position: fixed;
+  top: 92px;
+  right: 12px;
+  z-index: 32;
+  width: min(680px, calc(100vw - 24px));
+  max-height: calc(100vh - 110px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: rgba(26, 15, 42, 0.98);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+  padding: 12px 14px;
+  overflow: hidden;
+}
+.prob-status {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-soft);
+  line-height: 1.4;
+}
+.prob-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-right: 4px;
+}
+.prob-body > * { flex: 0 0 auto; }
+.prob-heading {
+  margin: 6px 0 2px;
+  color: var(--lavender);
+  line-height: 1.3;
+  letter-spacing: 0.03em;
+}
+.prob-heading-1 {
+  margin-top: 0;
+  font-size: 13px;
+  color: var(--pink-light);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.prob-heading-2 {
+  font-size: 12px;
+  color: var(--amber-bright);
+  border-bottom: 1px solid var(--border-dark);
+  padding-bottom: 3px;
+}
+.prob-heading-3,
+.prob-heading-4 {
+  font-size: 11px;
+  color: var(--lavender);
+}
+.prob-paragraph {
+  margin: 0 0 2px;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-soft);
+  white-space: pre-wrap;
+}
+.prob-table-wrap {
+  flex: 0 0 auto;
+  overflow: visible;
+  margin-bottom: 7px;
+  border: 1px solid var(--border-dark);
+  border-radius: 3px;
+  background: rgba(18, 10, 30, 0.45);
+}
+.prob-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-body);
+}
+.prob-table th,
+.prob-table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid rgba(74, 35, 82, 0.45);
+  text-align: right;
+  white-space: normal;
+  vertical-align: top;
+}
+.prob-table-generic th,
+.prob-table-generic td { text-align: left; }
+.prob-table tr:last-child td { border-bottom: none; }
+.prob-table th {
+  color: var(--lavender);
+  font-weight: 700;
+  background: rgba(42, 22, 63, 0.65);
+}
+.prob-table th:first-child,
+.prob-table td:first-child { text-align: left; }
+.prob-table-level-hit-by-regime th:nth-child(2),
+.prob-table-level-hit-by-regime td:nth-child(2) { text-align: left; }
+.prob-table-level-hit-by-regime th:nth-child(2),
+.prob-table-level-hit-by-regime td:nth-child(2) { padding-left: 10px; }
+.prob-table th.prob-current-column,
+.prob-table td.prob-current-column {
+  background: rgba(157, 123, 255, 0.17);
+  color: var(--text-bright);
+}
+.prob-table th.prob-current-column {
+  color: #ffffff;
+  box-shadow: inset 0 -2px 0 var(--lavender);
+}
+.prob-row-hit { opacity: 0.72; }
+.prob-row-hit .prob-target {
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+  color: var(--text-muted);
+}
+.prob-empty {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 6px 2px;
+}
+.prob-note {
+  font-family: var(--mono);
+  font-size: 9px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border-dark);
+  padding-top: 6px;
+}
+@media (max-width: 700px) {
+  .prob-panel { top: 86px; right: 8px; }
+}
+
 /* ---------- Chart pane ---------- */
 #chart-pane {
   flex: 1 1 auto;
@@ -506,7 +643,7 @@ body.ws-down #chart { opacity: 0.72; }
   background: rgba(26, 15, 42, 0.85);
 }
 .session-badge.session-rth { color: var(--green); border-color: var(--green); box-shadow: 0 0 6px rgba(126, 231, 135, 0.3); }
-.session-badge.session-on { color: var(--lavender); border-color: var(--violet); box-shadow: 0 0 6px rgba(157, 123, 255, 0.3); }
+.session-badge.session-eth { color: var(--lavender); border-color: var(--violet); box-shadow: 0 0 6px rgba(157, 123, 255, 0.3); }
 .session-badge.session-closed { color: var(--pink-light); border-color: var(--pink); }
 .session-badge.session-unknown { color: var(--text-muted); border-color: var(--border); }
 
@@ -778,6 +915,35 @@ body.ws-down #chart { opacity: 0.72; }
 .va-label.va-prev-vpoc {
   border-color: rgba(255, 212, 0, 0.45);
   color: #e5d28a;
+}
+.va-label.session-eth {
+  background: rgba(24, 15, 42, 0.92);
+  border-color: rgba(201, 160, 255, 0.48);
+  color: #dccbff;
+}
+.va-label.session-full {
+  background: rgba(18, 19, 40, 0.92);
+  border-color: rgba(122, 162, 255, 0.55);
+  color: #cfe0ff;
+}
+.va-label.session-rth {
+  background: rgba(17, 27, 29, 0.92);
+  border-color: rgba(126, 231, 135, 0.42);
+  color: #b8f5c0;
+}
+.va-label.session-ib {
+  background: rgba(17, 27, 29, 0.94);
+  border-color: rgba(126, 231, 135, 0.62);
+  color: #d8ffe0;
+}
+.va-label.va-rth-vwap {
+  border-color: rgba(255, 255, 255, 0.78);
+  color: #ffffff;
+}
+.va-label.level-hit {
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+  opacity: 0.62;
 }
 
 .vpoc-ext {

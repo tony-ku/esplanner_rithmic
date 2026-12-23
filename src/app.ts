@@ -5,6 +5,7 @@ import { WebSocketServer } from 'ws';
 import type { AppConfig } from './config.js';
 import { MarketState } from './domain/marketState.js';
 import { createLogger, type Logger } from './logging.js';
+import { readConditionalProbabilitiesReport } from './conditionalProbabilities.js';
 import { MarketService } from './market/marketService.js';
 import { UiHub } from './market/uiHub.js';
 import { findProjectRoot } from './paths.js';
@@ -18,6 +19,8 @@ export interface CreateAppOptions {
   provider?: MarketDataProvider;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** Test/local override; defaults to docs/conditional_probabilities.md. */
+  conditionalProbabilitiesFile?: string;
 }
 
 export interface AppInstance {
@@ -157,6 +160,17 @@ export function createApp(options: CreateAppOptions): AppInstance {
       valueArea: state.getValueArea() ?? null,
       previousValueArea: state.getPreviousValueArea() ?? null,
       ...(includeLevels ? { levels: state.getValueAreaLevels() } : {}),
+      serverTime: Date.now(),
+    });
+  });
+
+  app.get('/api/conditional-probabilities', (_req, res) => {
+    const result = readConditionalProbabilitiesReport(options.conditionalProbabilitiesFile);
+    res.json({
+      available: result.available,
+      source: result.source,
+      ...(result.report ? { report: result.report } : {}),
+      rthStudy: state.getRthStudy() ?? null,
       serverTime: Date.now(),
     });
   });

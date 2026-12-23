@@ -1,15 +1,19 @@
 import {
   buildQuoteView,
   buildVpocStepSeries,
+  buildVwapSeries,
   describePreviousValueArea,
   describeValueArea,
   formatCT,
   formatCTDateTime,
   formatPriceValue,
   formatVolume,
+  layoutLabelEntries,
   mapStatus,
+  planSessionLevelLabels,
   planValueAreaOverlayLabels,
   planVpocExtension,
+  sessionBandsFromTimes,
   sessionForEpoch,
 } from './chart-core.js';
 import { loadSettings, normalizeSettings, saveSettings, DEFAULT_SETTINGS } from './settings-core.js';
@@ -31,6 +35,11 @@ import {
   describeMboLevelActivity,
   mergeMboActivityBuckets,
 } from './mbo-core.js';
+import {
+  chartLabelHitKey,
+  describeProbabilityStudy,
+  evaluateReportRowHit,
+} from './probability-core.js';
 
 const MODE_STORAGE_KEY = 'rithmic-chart-mode-v1';
 
@@ -60,6 +69,11 @@ const els = {
   mboClose: document.getElementById('mbo-close'),
   mboStatus: document.getElementById('mbo-status'),
   mboLadder: document.getElementById('mbo-ladder'),
+  probToggle: document.getElementById('prob-toggle'),
+  probPanel: document.getElementById('prob-panel'),
+  probClose: document.getElementById('prob-close'),
+  probStatus: document.getElementById('prob-status'),
+  probBody: document.getElementById('prob-body'),
   chartPane: document.getElementById('chart-pane'),
   symbol: document.getElementById('symbol'),
   exchange: document.getElementById('exchange'),
@@ -119,6 +133,8 @@ const state = {
   valueAreaLevels: [],
   previousValueArea: null,
   sessionProfiles: [],
+  sessionLevels: null,
+  rthStudy: null,
   mode: 'candle',
   settings: normalizeSettings(null),
   activeSessionKey: null,
@@ -163,6 +179,15 @@ const state = {
     snapshot: null,
     subscribed: false,
     renderTimer: 0,
+  },
+  probabilities: {
+    available: false,
+    loaded: false,
+    loading: false,
+    open: false,
+    report: null,
+    error: null,
+    requestId: 0,
   },
 };
 
@@ -756,12 +781,42 @@ function scheduleValueAreaLabels() {
   });
 }
 
+function describeSessionLevels(name, session) {
+  if (!session || typeof session !== 'object') return '';
+  const parts = [name];
+  if (session.sessionDate) parts.push(session.sessionDate);
+  if (
+    Number.isFinite(Number(session.sessionStartMs)) &&
+    Number.isFinite(Number(session.sessionEndMs))
+  ) {
+    parts.push(
+      `${formatCT(Number(session.sessionStartMs) / 1000, false)}–${formatCT(Number(session.sessionEndMs) / 1000, false)} CT`,
+    );
+  }
+  if (session.complete === false) parts.push('partial session');
+  if (session.source) parts.push(`source: ${session.source}`);
+  return parts.join(' · ');
+}
+
+function describeFullVwapLevels(full) {
+  if (!full || typeof full !== 'object') return '';
+  const parts = ['Full session 17:00–16:00 CT'];
+  if (full.sessionDate) parts.push(full.sessionDate);
+  if (full.complete === false) parts.push('partial session');
+  if (full.source) parts.push(`source: ${full.source}`);
+  return parts.join(' · ');
+}
+
 function updateValueAreaLabels() {
   if (state.mode !== 'candle') return;
   if (!els.vaLabels || !candleSeries) return;
   const va = state.valueArea;
   const previous = state.previousValueArea;
-  if (!va && !previous) {
+  const sessionLevels = state.sessionLevels;
+  const hasSessionLabels = Boolean(
+    sessionLevels && (sessionLevels.eth || sessionLevels.rth || sessionLevels.fullVwap),
+  );
+  if (!va && !previous && !hasSessionLabels) {
     els.vaLabels.replaceChildren();
     return;
   }
@@ -808,7 +863,7 @@ function updateValueAreaLabels() {
         val: currentPrice(previous.val),
       }
     : null;
-  const layouts = planValueAreaOverlayLabels({
+  const valueAreaLayouts = planValueAreaOverlayLabels({
     vah: va?.vah ?? null,
     val: va?.val ?? null,
     yVah,
@@ -819,16 +874,38 @@ function updateValueAreaLabels() {
     precision,
     partial: va?.complete === false,
   });
+  const sessionLayouts = planSessionLevelLabels({
+    eth: sessionLevels?.eth ?? null,
+    rth: sessionLevels?.rth ?? null,
+    fullVwap: sessionLevels?.fullVwap ?? null,
+    priceToY: currentPrice,
+    height,
+    precision,
+  });
+  const layouts = layoutLabelEntries([...valueAreaLayouts, ...sessionLayouts], height, 14, 4);
   const currentTitle = describeValueArea(va);
   const previousTitle = describePreviousValueArea(previous);
+  const ethTitle = describeSessionLevels('ETH session', sessionLevels?.eth);
+  const rthTitle = describeSessionLevels('RTH session', sessionLevels?.rth);
+  const fullVwapTitle = describeFullVwapLevels(sessionLevels?.fullVwap);
+  const touched = state.rthStudy?.touched ?? null;
   for (const item of layouts) {
     const div = document.createElement('div');
-    div.className = `va-label va-${item.kind}`;
+    const hitKey = chartLabelHitKey(item.kind);
+    const hit = Boolean(hitKey && touched && touched[hitKey]);
+    div.className = `va-label va-${item.kind}${item.group ? ` session-${item.group}` : ''}${hit ? ' level-hit' : ''}`;
     div.textContent = item.text;
     div.style.top = `${item.y}px`;
     div.style.right = `${Math.max(56, scaleWidth + 10)}px`;
-    const isPrevious = item.kind.startsWith('prev-');
-    const title = isPrevious ? previousTitle : currentTitle;
+    let title = currentTitle;
+    if (item.kind.startsWith('prev-')) title = previousTitle;
+    else if (item.kind.startsWith('eth-') || item.kind === 'onvpoc') title = ethTitle;
+    else if (item.kind === 'full-vwap') title = fullVwapTitle;
+    else if (item.kind.startsWith('rth-')) title = rthTitle;
+    else if (item.kind === 'ibh' || item.kind === 'ibl' || item.kind.startsWith('ib-2x')) {
+      title = [rthTitle, 'Initial Balance 08:30–09:30 CT'].filter(Boolean).join(' · ');
+    }
+    if (hit) title = [title, 'Hit during RTH'].filter(Boolean).join(' · ');
     if (title) div.title = title;
     nodes.push(div);
   }
@@ -908,6 +985,118 @@ function drawVpocStepLine(ctx, points, color, lineWidth, plotRight, height) {
   ctx.restore();
 }
 
+function drawPolyline(ctx, points, color, lineWidth, plotRight, height) {
+  if (!Array.isArray(points) || points.length === 0) return;
+  const coords = [];
+  for (const point of points) {
+    const x = chart.timeScale().timeToCoordinate(point.time);
+    const y = candleSeries.priceToCoordinate(Number(point.value));
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    coords.push({ x, y });
+  }
+  if (coords.length === 0) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, plotRight, height);
+  ctx.clip();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lineWidth;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(coords[0].x, coords[0].y);
+  for (let i = 1; i < coords.length; i += 1) {
+    ctx.lineTo(coords[i].x, coords[i].y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawSessionBands(ctx, plotRight, height) {
+  const times = state.sortedTimes;
+  const bands = sessionBandsFromTimes(times);
+  if (bands.length === 0) return;
+  const timeScale = chart.timeScale();
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, plotRight, height);
+  ctx.clip();
+  for (const band of bands) {
+    if (band.kind !== 'eth' && band.kind !== 'rth') continue;
+    const xFirst = timeScale.timeToCoordinate(band.firstTime);
+    const xLast = timeScale.timeToCoordinate(band.lastTime);
+    if (!Number.isFinite(xFirst) || !Number.isFinite(xLast)) continue;
+    let stepBefore = null;
+    let stepAfter = null;
+    if (band.startIndex > 0) {
+      const prevX = timeScale.timeToCoordinate(times[band.startIndex - 1]);
+      if (Number.isFinite(prevX)) stepBefore = xFirst - prevX;
+    }
+    if (band.endIndex + 1 < times.length) {
+      const nextX = timeScale.timeToCoordinate(times[band.endIndex + 1]);
+      if (Number.isFinite(nextX)) stepAfter = nextX - xLast;
+    }
+    const fallback = 6;
+    const before = Math.max(1, Math.min(40, stepBefore ?? stepAfter ?? fallback));
+    const after = Math.max(1, Math.min(40, stepAfter ?? before));
+    const left = xFirst - before / 2;
+    const right = xLast + after / 2;
+    if (right < 0 || left > plotRight) continue;
+    const fillLeft = Math.max(0, Math.min(plotRight, left));
+    const fillRight = Math.max(0, Math.min(plotRight, right));
+    const bandWidth = fillRight - fillLeft;
+    if (bandWidth <= 0) continue;
+    const isRth = band.kind === 'rth';
+    ctx.fillStyle = isRth ? 'rgba(126, 231, 135, 0.045)' : 'rgba(157, 123, 255, 0.055)';
+    ctx.fillRect(fillLeft, 0, bandWidth, height);
+    if (left >= 0 && left <= plotRight) {
+      ctx.save();
+      ctx.strokeStyle = isRth ? 'rgba(126, 231, 135, 0.22)' : 'rgba(157, 123, 255, 0.24)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 4]);
+      ctx.beginPath();
+      ctx.moveTo(Math.round(left) + 0.5, 0);
+      ctx.lineTo(Math.round(left) + 0.5, height);
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (bandWidth >= 44) {
+      ctx.fillStyle = isRth ? 'rgba(126, 231, 135, 0.40)' : 'rgba(201, 160, 255, 0.40)';
+      ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      const textX = Math.max(fillLeft + 4, 4);
+      if (textX + 28 < fillRight) ctx.fillText(isRth ? 'RTH' : 'ETH', textX, 18);
+    }
+  }
+  ctx.restore();
+}
+
+function drawRthVwapLines(ctx, plotRight, height) {
+  const series = Array.isArray(state.sessionLevels?.rthVwapSeries)
+    ? state.sessionLevels.rthVwapSeries
+    : [];
+  for (const entry of series) {
+    if (!entry || !Array.isArray(entry.points) || entry.points.length === 0) continue;
+    const data = buildVwapSeries({
+      points: entry.points,
+      barTimes: state.sortedTimes,
+      barPeriodSec: state.barPeriod,
+      sessionStartMs: entry.sessionStartMs,
+      sessionEndMs: entry.sessionEndMs,
+    });
+    if (data.length === 0) continue;
+    drawPolyline(
+      ctx,
+      data,
+      entry.active ? 'rgba(255, 255, 255, 0.96)' : 'rgba(255, 255, 255, 0.68)',
+      entry.active ? 2 : 1.5,
+      plotRight,
+      height,
+    );
+  }
+}
+
 function drawProfileOverlay() {
   if (state.mode !== 'candle') return;
   const canvas = els.profileCanvas;
@@ -931,6 +1120,9 @@ function drawProfileOverlay() {
     typeof chart.priceScale('right').width === 'function' ? chart.priceScale('right').width() : 64;
   const plotRight = Math.max(0, width - scaleWidth);
   if (plotRight <= 0) return;
+
+  // Faint ETH/RTH session bands and separators under the chart overlays.
+  drawSessionBands(ctx, plotRight, height);
 
   // Prior-session final VAH/VAL/VPOC dashed references, confined to the prior session range.
   const previous = state.previousValueArea;
@@ -974,8 +1166,6 @@ function drawProfileOverlay() {
       },
     ];
   }
-  if (profiles.length === 0) return;
-
   const tickSize =
     Number.isFinite(Number(state.instrument?.tickSize)) && Number(state.instrument.tickSize) > 0
       ? Number(state.instrument.tickSize)
@@ -1051,6 +1241,11 @@ function drawProfileOverlay() {
     }
   }
   ctx.restore();
+
+  // White RTH VWAP line for every loaded RTH session (active session brightest).
+  drawRthVwapLines(ctx, plotRight, height);
+
+  if (profiles.length === 0) return;
 
   // Developing VPOC step line for every session (current + previous + older history).
   for (const profile of profiles) {
@@ -1843,6 +2038,8 @@ function applyStatePayload(payload) {
   state.valueAreaLevels = Array.isArray(payload.valueAreaLevels) ? payload.valueAreaLevels : [];
   state.previousValueArea = payload.previousValueArea || null;
   state.sessionProfiles = Array.isArray(payload.sessionProfiles) ? payload.sessionProfiles : [];
+  state.sessionLevels = payload.sessionLevels || null;
+  state.rthStudy = payload.rthStudy || null;
   const nextSessionKey = activeSessionKeyFromPayload(payload);
   if (nextSessionKey) {
     const changed = Boolean(state.activeSessionKey) && nextSessionKey !== state.activeSessionKey;
@@ -1862,6 +2059,7 @@ function applyStatePayload(payload) {
   updateLastBar();
   updatePriceLine();
   applyValueArea();
+  updateProbabilityLive();
   updateTpoLivePrice();
   updateHeatmapLivePrice();
   if (state.mode === 'heatmap' && heatmapRenderer) {
@@ -1890,6 +2088,8 @@ function handleSnapshot(snapshot) {
   state.valueAreaLevels = Array.isArray(snapshot.valueAreaLevels) ? snapshot.valueAreaLevels : [];
   state.previousValueArea = snapshot.previousValueArea || null;
   state.sessionProfiles = Array.isArray(snapshot.sessionProfiles) ? snapshot.sessionProfiles : [];
+  state.sessionLevels = snapshot.sessionLevels || null;
+  state.rthStudy = snapshot.rthStudy || null;
   const nextSessionKey = activeSessionKeyFromPayload(snapshot);
   if (nextSessionKey) state.activeSessionKey = nextSessionKey;
   if (Number.isFinite(Number(snapshot.barPeriod))) state.barPeriod = Number(snapshot.barPeriod);
@@ -1906,6 +2106,7 @@ function handleSnapshot(snapshot) {
   resetBars(snapshot.bars || []);
   updatePriceLine();
   applyValueArea();
+  updateProbabilityLive();
   updateTpoLivePrice();
   renderQuoteAndStatus();
   if (state.mode === 'footprint') loadFootprintData();
@@ -2226,6 +2427,7 @@ function setMboPanelOpen(open) {
   }
   if (state.mbo.open) {
     if (els.settingsPanel && !els.settingsPanel.hidden) openSettingsPanel(false);
+    if (state.probabilities.open) setProbabilityPanelOpen(false);
     startMboRenderTimer();
     sendWs({ type: 'mbo-subscribe', ...MBO_SUBSCRIBE_OPTIONS });
     renderMboLadder();
@@ -2236,6 +2438,164 @@ function setMboPanelOpen(open) {
     stopMboRenderTimer();
     sendWs({ type: 'mbo-unsubscribe' });
     renderMboLadder();
+  }
+}
+
+// ---------- Conditional probabilities panel ----------
+
+function buildProbabilityTableElement(table) {
+  const wrap = document.createElement('div');
+  wrap.className = 'prob-table-wrap';
+  const tableEl = document.createElement('table');
+  tableEl.className = `prob-table prob-table-${table.kind || 'generic'}`;
+  const regimeKeys = Array.isArray(table.headerRegimeKeys) ? table.headerRegimeKeys : [];
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const [index, header] of (Array.isArray(table.headers) ? table.headers : []).entries()) {
+    const th = document.createElement('th');
+    th.textContent = String(header ?? '');
+    const regime = regimeKeys[index];
+    if (regime) th.dataset.regime = String(regime);
+    headRow.append(th);
+  }
+  thead.append(headRow);
+  tableEl.append(thead);
+
+  const tbody = document.createElement('tbody');
+  for (const row of Array.isArray(table.rows) ? table.rows : []) {
+    if (!row) continue;
+    const tr = document.createElement('tr');
+    const targetKeys = Array.isArray(row.targetKeys) ? row.targetKeys : [];
+    if (targetKeys.length > 0 && row.hitMode) {
+      tr.dataset.targetKeys = targetKeys.join(',');
+      tr.dataset.hitMode = row.hitMode;
+    }
+    for (const [index, cell] of (Array.isArray(row.cells) ? row.cells : []).entries()) {
+      const td = document.createElement('td');
+      td.textContent = String(cell ?? '');
+      if (index === table.targetCellIndex) td.classList.add('prob-target');
+      const regime = regimeKeys[index];
+      if (regime) td.dataset.regime = String(regime);
+      tr.append(td);
+    }
+    tbody.append(tr);
+  }
+  tableEl.append(tbody);
+  wrap.append(tableEl);
+  return wrap;
+}
+
+function renderProbabilityPanel() {
+  if (!els.probBody || !els.probStatus) return;
+  const probabilities = state.probabilities;
+  els.probBody.replaceChildren();
+  if (!probabilities.available || !probabilities.report) {
+    const empty = document.createElement('div');
+    empty.className = 'prob-empty';
+    empty.textContent = probabilities.loading
+      ? 'Loading conditional probabilities…'
+      : probabilities.error
+        ? `Conditional probabilities unavailable: ${probabilities.error}`
+        : 'Conditional probabilities file not found.';
+    els.probBody.append(empty);
+    updateProbabilityLive();
+    return;
+  }
+  const blocks = Array.isArray(probabilities.report.blocks) ? probabilities.report.blocks : [];
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue;
+    if (block.type === 'heading') {
+      const level = Math.max(1, Math.min(4, Number(block.level) || 2));
+      const heading = document.createElement(`h${level}`);
+      heading.className = `prob-heading prob-heading-${level}`;
+      heading.textContent = String(block.text ?? '');
+      els.probBody.append(heading);
+    } else if (block.type === 'paragraph') {
+      const paragraph = document.createElement('p');
+      paragraph.className = 'prob-paragraph';
+      paragraph.textContent = String(block.text ?? '');
+      els.probBody.append(paragraph);
+    } else if (block.type === 'table' && block.table) {
+      els.probBody.append(buildProbabilityTableElement(block.table));
+    }
+  }
+  if (els.probBody.childElementCount === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'prob-empty';
+    empty.textContent = 'The conditional probabilities file contains no report blocks.';
+    els.probBody.append(empty);
+  }
+  updateProbabilityLive();
+}
+
+function updateProbabilityLive() {
+  if (els.probStatus) els.probStatus.textContent = describeProbabilityStudy(state.rthStudy);
+  if (!els.probBody) return;
+  const touched = state.rthStudy?.touched ?? null;
+  for (const row of els.probBody.querySelectorAll('tr[data-target-keys]')) {
+    const keys = String(row.dataset.targetKeys || '')
+      .split(',')
+      .filter(Boolean);
+    const hit = evaluateReportRowHit(keys, row.dataset.hitMode || null, touched);
+    row.classList.toggle('prob-row-hit', hit);
+    const target = row.querySelector('.prob-target');
+    if (target) target.title = hit ? 'Hit during RTH' : '';
+  }
+  const regime = state.rthStudy?.phase === 'pre' ? null : state.rthStudy?.regime ?? null;
+  for (const cell of els.probBody.querySelectorAll('[data-regime]')) {
+    cell.classList.toggle('prob-current-column', Boolean(regime) && cell.dataset.regime === regime);
+  }
+}
+
+async function loadConditionalProbabilities() {
+  const token = ++state.probabilities.requestId;
+  state.probabilities.loading = true;
+  try {
+    const response = await fetch('/api/conditional-probabilities', { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (token !== state.probabilities.requestId) return;
+    state.probabilities.loading = false;
+    state.probabilities.loaded = true;
+    const available = Boolean(response.ok && data.available && data.report);
+    state.probabilities.available = available;
+    state.probabilities.error = response.ok ? data.error || null : data.error || `HTTP ${response.status}`;
+    if (data.rthStudy) state.rthStudy = data.rthStudy;
+    if (available) {
+      state.probabilities.report = data.report;
+    } else {
+      state.probabilities.report = null;
+      if (state.probabilities.open) setProbabilityPanelOpen(false);
+    }
+    if (els.probToggle) els.probToggle.hidden = !available;
+    updateProbabilityLive();
+    if (state.mode === 'candle') scheduleValueAreaLabels();
+    if (state.probabilities.open) renderProbabilityPanel();
+  } catch (error) {
+    if (token !== state.probabilities.requestId) return;
+    state.probabilities.loading = false;
+    state.probabilities.loaded = true;
+    state.probabilities.error = error instanceof Error ? error.message : String(error);
+    if (!state.probabilities.available) {
+      state.probabilities.report = null;
+      if (els.probToggle) els.probToggle.hidden = true;
+      if (state.probabilities.open) setProbabilityPanelOpen(false);
+    }
+    updateProbabilityLive();
+  }
+}
+
+function setProbabilityPanelOpen(open) {
+  const next = Boolean(open) && state.probabilities.available;
+  state.probabilities.open = next;
+  if (els.probPanel) els.probPanel.hidden = !next;
+  if (els.probToggle) {
+    els.probToggle.setAttribute('aria-expanded', next ? 'true' : 'false');
+    els.probToggle.classList.toggle('prob-active', next);
+  }
+  if (next) {
+    if (els.settingsPanel && !els.settingsPanel.hidden) openSettingsPanel(false);
+    if (state.mbo.open) setMboPanelOpen(false);
+    renderProbabilityPanel();
   }
 }
 
@@ -2581,6 +2941,7 @@ function handleSettingsChange(event) {
 function openSettingsPanel(open) {
   if (!els.settingsPanel || !els.settingsToggle) return;
   if (open && state.mbo.open) setMboPanelOpen(false);
+  if (open && state.probabilities.open) setProbabilityPanelOpen(false);
   els.settingsPanel.hidden = !open;
   els.settingsToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
   if (open) renderSettingsUI();
@@ -2647,6 +3008,7 @@ function connect() {
       loadHeatmapData({ preserveView: true, silent: true });
     }
     if (state.mbo.open) sendWs({ type: 'mbo-subscribe', ...MBO_SUBSCRIBE_OPTIONS });
+    void loadConditionalProbabilities();
   });
 
   ws.addEventListener('message', (event) => {
@@ -2695,6 +3057,12 @@ function boot() {
   }
   if (els.mboClose) {
     els.mboClose.addEventListener('click', () => setMboPanelOpen(false));
+  }
+  if (els.probToggle) {
+    els.probToggle.addEventListener('click', () => setProbabilityPanelOpen(!state.probabilities.open));
+  }
+  if (els.probClose) {
+    els.probClose.addEventListener('click', () => setProbabilityPanelOpen(false));
   }
   if (els.settingsReset) {
     els.settingsReset.addEventListener('click', () => {
@@ -2766,6 +3134,7 @@ function boot() {
   applyBarPeriodNote();
   renderSettingsUI();
   syncHeatmapControls();
+  void loadConditionalProbabilities();
   connect();
   if (storedMode !== 'candle') setMode(storedMode);
   setInterval(updateFeedMeta, 1000);
